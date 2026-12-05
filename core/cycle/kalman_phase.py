@@ -194,3 +194,107 @@ def compute_region_kalman_phases(
         frames.append(sub)
 
     return pd.concat(frames, ignore_index=True).sort_values(["region_code", "as_of_date"]).reset_index(drop=True)
+
+
+# Safe economically grounded bounds & fallbacks for damped clockwise business-cycle dynamics:
+# Period in [24M, 120M] (freq_rad in [2*pi/120, 2*pi/24], default ~54M Juglar cycle),
+# damping rho in [0.88, 0.985] (default 0.95), innovation variance q_var in [0.015, 0.35].
+DEFAULT_CYCLE_DYNAMICS: dict[str, float] = {
+    "rho": 0.95,
+    "freq_rad": float(2.0 * np.pi / 54.0),
+    "q_var": 0.06,
+}
+RHO_BOUNDS: tuple[float, float] = (0.88, 0.985)
+FREQ_RAD_BOUNDS: tuple[float, float] = (float(2.0 * np.pi / 120.0), float(2.0 * np.pi / 24.0))
+Q_VAR_BOUNDS: tuple[float, float] = (0.015, 0.35)
+
+
+def fit_damped_cycle_dynamics(
+    cycle_level: pd.Series | np.ndarray,
+    cycle_velocity: pd.Series | np.ndarray,
+    min_obs: int = 24,
+) -> dict[str, float]:
+    """Fit per-region damped clockwise harmonic dynamics `(rho, freq_rad, q_var)` via closed-form OLS.
+
+    Matches the exact clockwise polar convention `theta_t = atan2(y_t, x_t) % 360`:
+        x_{t+1} =  a * x_t + b * y_t + eps_x
+        y_{t+1} = -b * x_t + a * y_t + eps_y
+    where `a = rho * cos(freq_rad)` and `b = rho * sin(freq_rad)`.
+    Returns safe bounded fallbacks if history is too short or hits numerical boundaries.
+    """
+    x = np.asarray(cycle_level, dtype=float)
+    y = np.asarray(cycle_velocity, dtype=float)
+    finite = np.isfinite(x) & np.isfinite(y)
+    x = x[finite]
+    y = y[finite]
+
+    if len(x) < min_obs:
+        return dict(DEFAULT_CYCLE_DYNAMICS)
+
+    # Skip initial warm-up months if ample history exists so transient scaling doesn't skew fit
+    if len(x) > 48:
+        x = x[12:]
+        y = y[12:]
+
+    x_prev, x_next = x[:-1], x[1:]
+    y_prev, y_next = y[:-1], y[1:]
+    denom = float(np.sum(x_prev**2 + y_prev**2))
+    if denom <= 1e-8:
+        return dict(DEFAULT_CYCLE_DYNAMICS)
+
+    a_hat = float(np.sum(x_prev * x_next + y_prev * y_next) / denom)
+    b_hat = float(np.sum(y_prev * x_next - x_prev * y_next) / denom)
+
+    rho_raw = float(np.hypot(a_hat, b_hat))
+    freq_raw = float(np.arctan2(b_hat, a_hat))
+
+    # If the raw rotation angle is non-positive or implausibly extreme, fall back cleanly
+    if not np.isfinite(rho_raw) or not np.isfinite(freq_raw):
+        return dict(DEFAULT_CYCLE_DYNAMICS)
+
+    rho = float(np.clip(rho_raw, RHO_BOUNDS[0], RHO_BOUNDS[1]))
+    if freq_raw <= 0.0:
+        freq_rad = DEFAULT_CYCLE_DYNAMICS["freq_rad"]
+    else:
+        freq_rad = float(np.clip(freq_raw, FREQ_RAD_BOUNDS[0], FREQ_RAD_BOUNDS[1]))
+
+    # Compute 1-step innovation variance under the bounded transition matrix
+    a_eff = rho * float(np.cos(freq_rad))
+    b_eff = rho * float(np.sin(freq_rad))
+    res_x = x_next - (a_eff * x_prev + b_eff * y_prev)
+    res_y = y_next - (-b_eff * x_prev + a_eff * y_prev)
+    q_raw = float(0.5 * (np.mean(res_x**2) + np.mean(res_y**2)))
+    q_var = (
+        float(np.clip(q_raw, Q_VAR_BOUNDS[0], Q_VAR_BOUNDS[1]))
+        if np.isfinite(q_raw)
+        else DEFAULT_CYCLE_DYNAMICS["q_var"]
+    )
+
+    return {
+        "rho": rho,
+        "freq_rad": freq_rad,
+        "q_var": q_var,
+    }
+
+
+def fit_all_region_cycle_dynamics(
+    signals_df: pd.DataFrame,
+    as_of_cutoff: pd.Timestamp | None = None,
+) -> dict[str, dict[str, float]]:
+    """Fit damped clockwise harmonic dynamics `(rho, freq_rad, q_var)` for every region in `signals_df`.
+
+    When `as_of_cutoff` is supplied, only observations `<= as_of_cutoff` are used (strictly causal).
+    """
+    work = signals_df
+    if as_of_cutoff is not None:
+        cutoff_ts = pd.Timestamp(as_of_cutoff)
+        work = signals_df[pd.to_datetime(signals_df["as_of_date"]) <= cutoff_ts]
+
+    params: dict[str, dict[str, float]] = {}
+    for region_code, grp in work.groupby("region_code", sort=True):
+        sub = grp.sort_values("as_of_date")
+        params[str(region_code)] = fit_damped_cycle_dynamics(
+            sub["cycle_level"].to_numpy(dtype=float),
+            sub["cycle_velocity"].to_numpy(dtype=float),
+        )
+    return params

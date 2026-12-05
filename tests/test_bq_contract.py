@@ -15,6 +15,9 @@ from core.publish import bq_publisher as bq_mod
 from core.publish.bq_publisher import (
     CONTRACT_BQ_SCHEMA,
     CONTRACT_COLUMNS,
+    FORECAST_BQ_SCHEMA,
+    FORECAST_COLUMNS,
+    MacroForecastRecord,
     MacroPhaseRecord,
     build_validated_contract_df,
 )
@@ -58,14 +61,18 @@ def test_contract_schema_and_ranges_end_to_end(tmp_path: Path) -> None:
     )
     df = artifacts.contract_df
 
-    assert len(CONTRACT_COLUMNS) == 16
-    assert len(CONTRACT_BQ_SCHEMA) == 16
+    assert len(CONTRACT_COLUMNS) == 20
+    assert len(CONTRACT_BQ_SCHEMA) == 20
     assert tuple(df.columns) == CONTRACT_COLUMNS
     assert tuple(f.name for f in CONTRACT_BQ_SCHEMA) == CONTRACT_COLUMNS
     assert df.isna().sum().sum() == 0, "Contract DataFrame must have zero NaNs!"
 
     assert ((df["phase_angle_deg"] >= 0.0) & (df["phase_angle_deg"] < 360.0)).all()
-    assert ((df["recession_prob"] >= 0.0) & (df["recession_prob"] <= 1.0)).all()
+    for pcol in ("recession_prob", "rec_prob_3m", "rec_prob_6m", "rec_prob_12m", "rec_prob_18m"):
+        assert ((df[pcol] >= 0.0) & (df[pcol] <= 1.0)).all()
+    assert (df["rec_prob_3m"] <= df["rec_prob_6m"] + 1e-12).all()
+    assert (df["rec_prob_6m"] <= df["rec_prob_12m"] + 1e-12).all()
+    assert (df["rec_prob_12m"] <= df["rec_prob_18m"] + 1e-12).all()
     assert ((df["global_sync_index"] >= 0.0) & (df["global_sync_index"] <= 1.0)).all()
     assert (df["amplitude"] >= 0.0).all()
     assert (df["kalman_var"] >= 0.0).all()
@@ -73,6 +80,15 @@ def test_contract_schema_and_ranges_end_to_end(tmp_path: Path) -> None:
     # Exact algebraic consistency between (cycle_level, cycle_velocity) and (phase_angle_deg, amplitude)
     recomputed_amp = np.hypot(df["cycle_level"], df["cycle_velocity"])
     np.testing.assert_allclose(df["amplitude"].to_numpy(), recomputed_amp, atol=1e-9)
+
+    # Validate companion 16-column 18M forecast contract
+    fc_df = artifacts.forecast_df
+    assert len(FORECAST_COLUMNS) == 16
+    assert len(FORECAST_BQ_SCHEMA) == 16
+    assert tuple(fc_df.columns) == FORECAST_COLUMNS
+    assert tuple(f.name for f in FORECAST_BQ_SCHEMA) == FORECAST_COLUMNS
+    assert fc_df.isna().sum().sum() == 0
+    MacroForecastRecord.model_validate(fc_df.iloc[-1].to_dict())
 
     # Validate latest record directly through Pydantic
     MacroPhaseRecord.model_validate(df.iloc[-1].to_dict())
@@ -96,6 +112,10 @@ def test_contract_rejects_out_of_range_values() -> None:
                 "inflation_z": 0.2,
                 "kalman_var": 0.1,
                 "recession_prob": 0.15,
+                "rec_prob_3m": 0.18,
+                "rec_prob_6m": 0.22,
+                "rec_prob_12m": 0.28,
+                "rec_prob_18m": 0.34,
                 "global_sync_index": 0.7,
             }
         ]
@@ -110,3 +130,4 @@ def test_bq_publisher_uses_write_truncate_and_clustering() -> None:
     assert "insert_rows_json" not in src
     assert "WRITE_TRUNCATE" in src
     assert 'clustering_fields=["region_code", "as_of_date"]' in src
+    assert 'clustering_fields=["region_code", "forecast_origin_date"]' in src

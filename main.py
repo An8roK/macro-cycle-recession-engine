@@ -1,6 +1,10 @@
-"""Standalone Multi-Region Streamlit UI — Global Business Cycle & Sine-Curve Phase Engine v2."""
+"""Standalone Multi-Region Streamlit UI — Global Business Cycle & Sine-Curve Phase Engine v2.1."""
 
 from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
 
 import pandas as pd
 import streamlit as st
@@ -9,18 +13,32 @@ from core.charts_v2 import (
     build_cycle_clock_chart,
     build_lead_lag_heatmap,
     build_multi_region_comparison_chart,
+    build_recession_term_structure_chart,
     build_regional_sine_deep_dive_chart,
     build_sine_wave_cycle_chart,
 )
 from core.cycle.global_composite import GLOBAL_SYNC_CODE
-from core.cycle.recession_bridge import compute_oos_and_lagged_metrics, detect_cli_contractions
+from core.cycle.kalman_phase import fit_all_region_cycle_dynamics
+from core.cycle.recession_bridge import (
+    ALL_HORIZON_SPECS,
+    FORWARD_PROB_COLUMNS,
+    compute_oos_and_lagged_metrics,
+    detect_cli_contractions,
+)
 from core.pipeline import run_v2_pipeline
 from core.publish.bq_publisher import (
     CONTRACT_BQ_SCHEMA,
+    FORECAST_BQ_SCHEMA,
     SignalsMacroPublisher,
 )
 from core.registry import RegionRegistry, load_regions_registry
 from src.warehouse import BigQueryWarehouse
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+LOCAL_PREVIEW_DIR = PROJECT_ROOT / "cache"
+LOCAL_PREVIEW_SIGNALS = LOCAL_PREVIEW_DIR / "v2_1_signals_preview.parquet"
+LOCAL_PREVIEW_FORECAST = LOCAL_PREVIEW_DIR / "v2_1_forecast_preview.parquet"
+LOCAL_PREVIEW_PARAMS = LOCAL_PREVIEW_DIR / "v2_1_region_params.json"
 
 REGIME_WINDOWS: dict[str, tuple[str | None, str | None]] = {
     "Full History (1970–Present)": (None, None),
@@ -43,15 +61,52 @@ V2_TO_V1_REGION: dict[str, str] = {
 }
 
 
-@st.cache_data(ttl=3600, show_spinner="Loading Global Business Cycle signals from BigQuery...")
-def _load_v2_signals() -> tuple[pd.DataFrame, dict[str, object], str]:
-    """Read Gold signal contract from BigQuery, falling back to local causal run if offline."""
+@st.cache_data(ttl=3600, show_spinner="Loading Global Business Cycle signals...")
+def _load_v2_signals(
+    use_local_preview: bool = False,
+) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, dict[str, float]], dict[str, object], str]:
+    """Read Gold signal + 18M forecast contracts from local preview, BigQuery, or local fallback."""
+    if use_local_preview and LOCAL_PREVIEW_SIGNALS.exists():
+        df = pd.read_parquet(LOCAL_PREVIEW_SIGNALS)
+        df["as_of_date"] = pd.to_datetime(df["as_of_date"])
+
+        if LOCAL_PREVIEW_FORECAST.exists():
+            fc_df = pd.read_parquet(LOCAL_PREVIEW_FORECAST)
+            if not fc_df.empty:
+                fc_df["forecast_origin_date"] = pd.to_datetime(fc_df["forecast_origin_date"])
+                fc_df["target_date"] = pd.to_datetime(fc_df["target_date"])
+        else:
+            fc_df = pd.DataFrame()
+
+        if LOCAL_PREVIEW_PARAMS.exists():
+            region_params = json.loads(LOCAL_PREVIEW_PARAMS.read_text(encoding="utf-8"))
+        else:
+            region_params = fit_all_region_cycle_dynamics(df)
+
+        meta = {
+            "table_id": f"local-preview ({LOCAL_PREVIEW_SIGNALS.name})",
+            "location": "local",
+            "clustering_fields": ["region_code", "as_of_date"],
+            "row_count": len(df),
+            "forecast_row_count": len(fc_df),
+            "region_count": int(df["region_code"].nunique()),
+            "min_date": str(df["as_of_date"].min().date()),
+            "max_date": str(df["as_of_date"].max().date()),
+            "latest_published_at": str(df["published_at"].max()) if "published_at" in df.columns else "-",
+        }
+        return df, fc_df, region_params, meta, "Local Preview (v2.1)"
+
     try:
         pub = SignalsMacroPublisher()
         df = pub.read_signals()
         meta = pub.get_contract_metadata()
+        raw_fc = pub.read_forecasts() if hasattr(pub, "read_forecasts") else pd.DataFrame()
+        fc_df = raw_fc if isinstance(raw_fc, pd.DataFrame) else pd.DataFrame()
         if not df.empty:
-            return df, meta, "BigQuery Gold Contract"
+            region_params = fit_all_region_cycle_dynamics(df)
+            meta = dict(meta)
+            meta["forecast_row_count"] = len(fc_df)
+            return df, fc_df, region_params, meta, "BigQuery Gold Contract"
     except Exception as exc:
         err_msg = str(exc)
     else:
@@ -60,18 +115,23 @@ def _load_v2_signals() -> tuple[pd.DataFrame, dict[str, object], str]:
     artifacts = run_v2_pipeline()
     df = artifacts.contract_df.copy()
     df["as_of_date"] = pd.to_datetime(df["as_of_date"])
+    fc_df = artifacts.forecast_df.copy()
+    if not fc_df.empty:
+        fc_df["forecast_origin_date"] = pd.to_datetime(fc_df["forecast_origin_date"])
+        fc_df["target_date"] = pd.to_datetime(fc_df["target_date"])
     meta = {
         "table_id": "local-fallback (BigQuery unavailable)",
         "location": "local",
         "clustering_fields": ["region_code", "as_of_date"],
         "row_count": len(df),
+        "forecast_row_count": len(fc_df),
         "region_count": int(df["region_code"].nunique()),
         "min_date": str(df["as_of_date"].min().date()),
         "max_date": str(df["as_of_date"].max().date()),
         "latest_published_at": str(df["published_at"].max()),
         "fallback_reason": err_msg,
     }
-    return df, meta, "Local Fallback"
+    return df, fc_df, artifacts.region_params, meta, "Local Fallback"
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -223,7 +283,54 @@ def _ensure_sine_window_saved(date_strs: list[str]) -> tuple[str, str]:
     return saved_start, saved_end
 
 
-def _render_tab1_cycle_clock(signals_df: pd.DataFrame, clock_regions: list[str]) -> None:
+def _has_forward_horizons(df: pd.DataFrame) -> bool:
+    return all(col in df.columns for col in FORWARD_PROB_COLUMNS)
+
+
+def _render_recession_term_structure_strip(
+    row: pd.Series,
+    title_label: str,
+    show_chart: bool = False,
+    as_of_label: str = "",
+) -> None:
+    """Render a compact 5-horizon (`Now | 3M | 6M | 12M | 18M`) recession risk strip (+ optional bar chart)."""
+    available_specs = [
+        (h_lbl, col)
+        for _, h_lbl, col in ALL_HORIZON_SPECS
+        if col in row.index and pd.notna(row[col])
+    ]
+    if not available_specs:
+        return
+
+    st.markdown(f"**{title_label}**")
+    stage = str(row.get("phase_label", ""))
+    cols = st.columns(len(available_specs))
+    for ui_col, (h_lbl, col_name) in zip(cols, available_specs):
+        prob = float(row[col_name])
+        sub_txt = "Contemporaneous" if h_lbl == "Now" else f"Cumulative ≤ {h_lbl}"
+        ui_col.metric(
+            f"Recession Risk ({h_lbl})",
+            f"{prob * 100.0:.1f}%",
+            delta=sub_txt,
+            delta_color=_risk_delta_color(prob, stage if h_lbl == "Now" else ""),
+            delta_arrow="off",
+        )
+
+    if show_chart and len(available_specs) >= 2:
+        ts_fig = build_recession_term_structure_chart(
+            row=row,
+            region_label=str(row.get("region_name", row.get("region_code", ""))),
+            as_of_label=as_of_label,
+        )
+        st.plotly_chart(ts_fig, theme="streamlit", width="stretch")
+
+
+def _render_tab1_cycle_clock(
+    signals_df: pd.DataFrame,
+    clock_regions: list[str],
+    forecast_df: pd.DataFrame,
+    region_params: dict[str, dict[str, float]],
+) -> None:
     all_dates = sorted(signals_df["as_of_date"].unique())
     scrubber_dates = [pd.Timestamp(d) for d in all_dates if pd.Timestamp(d) >= pd.Timestamp("1975-01-01")]
     if not scrubber_dates:
@@ -243,6 +350,7 @@ def _render_tab1_cycle_clock(signals_df: pd.DataFrame, clock_regions: list[str])
     )
 
     show_envelope = True
+    show_forecast = True
     start_date = scrubber_dates[0]
     selected_date = scrubber_dates[-1]
 
@@ -289,8 +397,8 @@ def _render_tab1_cycle_clock(signals_df: pd.DataFrame, clock_regions: list[str])
         start_date = str_to_ts[start_str]
         selected_date = str_to_ts[end_str]
 
-        # Compact 1-click cycle preset buttons + amplitude envelope toggle
-        p1, p2, p3, p4, p5 = st.columns([1.2, 1.2, 1.3, 1.0, 1.5])
+        # Compact 1-click cycle preset buttons + amplitude envelope & 18M Kalman forecast toggles
+        p1, p2, p3, p4, p5, p6 = st.columns([1.05, 1.05, 1.15, 0.95, 1.4, 1.4])
         p1.button(
             "2008 GFC",
             help="2007-06 → 2010-06",
@@ -320,11 +428,12 @@ def _render_tab1_cycle_clock(signals_df: pd.DataFrame, clock_regions: list[str])
             args=(last5_start, latest_str),
         )
         show_envelope = p5.toggle("Show ± Amplitude Impact Envelope (r_t)", value=True)
+        show_forecast = p6.toggle("Show 18M Kalman Forecast", value=True)
 
         n_months = (selected_date.year - start_date.year) * 12 + (selected_date.month - start_date.month) + 1
         st.caption(
             f"Window: `{start_str}` → `{end_str}` ({n_months} month{'s' if n_months != 1 else ''})  |  "
-            "KPI strip and snapshot table synced to window end date. "
+            "KPI strip, term structure, and snapshot table synced to window end date. "
             "Tip: Select a single region in the sidebar for phase-colored quadrant fills & turning-point markers."
         )
 
@@ -404,13 +513,39 @@ def _render_tab1_cycle_clock(signals_df: pd.DataFrame, clock_regions: list[str])
             end_date=selected_date,
             selected_regions=chosen_regions,
             show_envelope=show_envelope,
+            show_forecast=show_forecast,
+            forecast_df=forecast_df,
+            region_params=region_params,
         )
     st.plotly_chart(fig, theme="streamlit", width="stretch")
+
+    # Compact Recession Risk Term Structure (Now -> 18M) synced to active date & focus region
+    if not snap.empty and _has_forward_horizons(snap):
+        if len(chosen_regions) == 1:
+            focus_code = chosen_regions[0]
+        elif "G20" in set(snap["region_code"]):
+            focus_code = "G20"
+        elif GLOBAL_SYNC_CODE in set(snap["region_code"]):
+            focus_code = GLOBAL_SYNC_CODE
+        else:
+            focus_code = chosen_regions[0]
+        focus_match = snap[snap["region_code"] == focus_code]
+        if not focus_match.empty:
+            focus_row = focus_match.iloc[0]
+            _render_recession_term_structure_strip(
+                row=focus_row,
+                title_label=(
+                    f"Recession Risk Term Structure (Now → 18M) — "
+                    f"{focus_row['region_name']} ({focus_code}, {selected_date.strftime('%Y-%m')})"
+                ),
+                show_chart=True,
+                as_of_label=selected_date.strftime("%Y-%m"),
+            )
 
     st.subheader(f"Regional Business Cycle Snapshot ({selected_date.strftime('%Y-%m')})")
     table_df = snap.sort_values("phase_angle_deg", ascending=False).copy()
     table_df["Inflation State"] = table_df["inflation_z"].map(_inflation_regime_badge)
-    table_df["Recession Prob (%)"] = table_df["recession_prob"] * 100.0
+    table_df["Rec. Now (%)"] = table_df["recession_prob"] * 100.0
     show_cols = [
         "region_code",
         "region_name",
@@ -419,9 +554,27 @@ def _render_tab1_cycle_clock(signals_df: pd.DataFrame, clock_regions: list[str])
         "amplitude",
         "inflation_z",
         "Inflation State",
-        "Recession Prob (%)",
-        "benchmark_etf",
+        "Rec. Now (%)",
     ]
+    fmt_map: dict[str, str] = {
+        "Phase Angle (°)": "{:.1f}°",
+        "Amplitude": "{:.2f}",
+        "Inflation z": "{:+.2f}",
+        "Rec. Now (%)": "{:.1f}%",
+    }
+    if _has_forward_horizons(table_df):
+        table_df["Rec. 6M (%)"] = table_df["rec_prob_6m"] * 100.0
+        table_df["Rec. 12M (%)"] = table_df["rec_prob_12m"] * 100.0
+        table_df["Rec. 18M (%)"] = table_df["rec_prob_18m"] * 100.0
+        show_cols.extend(["Rec. 6M (%)", "Rec. 12M (%)", "Rec. 18M (%)"])
+        fmt_map.update(
+            {
+                "Rec. 6M (%)": "{:.1f}%",
+                "Rec. 12M (%)": "{:.1f}%",
+                "Rec. 18M (%)": "{:.1f}%",
+            }
+        )
+    show_cols.append("benchmark_etf")
     renamed = table_df[show_cols].rename(
         columns={
             "region_code": "Code",
@@ -434,14 +587,7 @@ def _render_tab1_cycle_clock(signals_df: pd.DataFrame, clock_regions: list[str])
         }
     )
     st.dataframe(
-        renamed.style.format(
-            {
-                "Phase Angle (°)": "{:.1f}°",
-                "Amplitude": "{:.2f}",
-                "Inflation z": "{:+.2f}",
-                "Recession Prob (%)": "{:.1f}%",
-            }
-        ),
+        renamed.style.format(fmt_map),
         width="stretch",
         hide_index=True,
     )
@@ -491,6 +637,20 @@ def _render_tab2_regional_deep_dive(
         delta_arrow="off",
     )
 
+    if _has_forward_horizons(r_df):
+        _render_recession_term_structure_strip(
+            row=latest,
+            title_label=f"Recession Risk Term Structure (Now → 18M) — {selected_region} ({latest['as_of_date'].strftime('%Y-%m')})",
+            show_chart=False,
+        )
+        visible_horizons = st.multiselect(
+            "Overlay Forward Recession Horizons (Bottom Subplot)",
+            options=["Now", "3M", "6M", "12M", "18M"],
+            default=["Now", "6M", "12M", "18M"],
+        )
+    else:
+        visible_horizons = ["Now"]
+
     if selected_region == "USA" and not us_nber_flags.empty:
         rec_flags = r_df["as_of_date"].map(us_nber_flags)
         rec_label = "NBER US Recessions"
@@ -505,6 +665,7 @@ def _render_tab2_regional_deep_dive(
         region_df=r_df,
         recession_flags=rec_flags,
         recession_label=rec_label,
+        visible_horizons=visible_horizons or ["Now"],
     )
     st.plotly_chart(fig, theme="streamlit", width="stretch")
 
@@ -682,11 +843,17 @@ def _render_tab4_registry_and_contract(
         st.dataframe(pd.DataFrame(reg_rows), width="stretch", hide_index=True)
 
     with col_right:
-        st.subheader("16-Column BigQuery Schema")
+        st.subheader(f"{len(CONTRACT_BQ_SCHEMA)}-Column Signals Schema (`v1_cycle_phase_monthly`)")
         schema_df = pd.DataFrame(
             [{"Column": f.name, "Type": f.field_type, "Mode": f.mode} for f in CONTRACT_BQ_SCHEMA]
         )
         st.dataframe(schema_df, width="stretch", hide_index=True)
+
+        with st.expander(f"{len(FORECAST_BQ_SCHEMA)}-Column Forecast Schema (`v1_cycle_forecast_monthly`)"):
+            fc_schema_df = pd.DataFrame(
+                [{"Column": f.name, "Type": f.field_type, "Mode": f.mode} for f in FORECAST_BQ_SCHEMA]
+            )
+            st.dataframe(fc_schema_df, width="stretch", hide_index=True)
 
     st.subheader("Zero-Code Country Onboarding (6-Line Edit in `config/regions.yaml`)")
     st.code(
@@ -715,7 +882,10 @@ def render_dashboard() -> None:
     )
 
     registry = load_regions_registry()
-    signals_df, meta, source_label = _load_v2_signals()
+    use_local_preview = os.getenv("USE_LOCAL_SIGNALS", "0").strip() == "1"
+    signals_df, forecast_df, region_params, meta, source_label = _load_v2_signals(
+        use_local_preview=use_local_preview
+    )
     if signals_df.empty:
         st.error("No cycle phase signals available. Run `python scripts/publish_signals.py` first.")
         return
@@ -725,8 +895,8 @@ def render_dashboard() -> None:
         r.region_code for r in registry.non_aggregate_regions if r.region_code in all_codes
     ]
 
-    st.sidebar.title("Global Cycle Phase v2")
-    st.sidebar.caption("Strictly causal Kalman sine-curve engine + BigQuery Gold contract")
+    st.sidebar.title("Global Cycle Phase v2.1")
+    st.sidebar.caption("Strictly causal Kalman sine-curve engine, 18M projection & multi-horizon risk")
 
     ordered_deep = [GLOBAL_SYNC_CODE, "G20"] + [
         c for c in all_codes if c not in (GLOBAL_SYNC_CODE, "G20")
@@ -766,7 +936,7 @@ def render_dashboard() -> None:
     )
 
     with tab1:
-        _render_tab1_cycle_clock(signals_df, clock_regions)
+        _render_tab1_cycle_clock(signals_df, clock_regions, forecast_df, region_params)
     with tab2:
         _render_tab2_regional_deep_dive(
             signals_df=signals_df,

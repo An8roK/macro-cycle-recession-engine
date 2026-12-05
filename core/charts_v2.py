@@ -8,6 +8,8 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 from core.cycle.global_composite import GLOBAL_SYNC_CODE
+from core.cycle.kalman_forecast import project_cycle_horizon
+from core.cycle.kalman_phase import DEFAULT_CYCLE_DYNAMICS, fit_damped_cycle_dynamics
 
 REGION_PALETTE: dict[str, str] = {
     "GLOBAL_SYNC": "#06B6D4",
@@ -451,12 +453,22 @@ def build_cycle_clock_chart(
     return fig
 
 
+HORIZON_TRACE_STYLES: dict[str, tuple[str, str, dict]] = {
+    "Now": ("recession_prob", "Now (Contemp.)", dict(color="#EF4444", width=2.2)),
+    "3M": ("rec_prob_3m", "3M Forward", dict(color="#F97316", width=1.8)),
+    "6M": ("rec_prob_6m", "6M Forward", dict(color="#F59E0B", width=1.9, dash="dot")),
+    "12M": ("rec_prob_12m", "12M Forward", dict(color="#3B82F6", width=2.1, dash="dash")),
+    "18M": ("rec_prob_18m", "18M Forward", dict(color="#8B5CF6", width=2.0, dash="longdash")),
+}
+
+
 def build_regional_sine_deep_dive_chart(
     region_df: pd.DataFrame,
     recession_flags: pd.Series | None = None,
     recession_label: str = "Historical Contractions",
+    visible_horizons: list[str] | None = None,
 ) -> go.Figure:
-    """Tab 2 multi-panel chart with clean elevated legend and gap-broken phase wrap-arounds."""
+    """Tab 2 multi-panel chart with clean elevated legend, gap-broken wrap-arounds, and horizon overlays."""
     sub = region_df.sort_values("as_of_date").copy()
     region_code = str(sub["region_code"].iloc[0])
     region_name = str(sub["region_name"].iloc[0])
@@ -534,16 +546,29 @@ def build_regional_sine_deep_dive_chart(
         row=2, col=1, secondary_y=True,
     )
 
-    # Row 3: Recession Probability
-    fig.add_trace(
-        go.Scatter(
-            x=sub["as_of_date"], y=sub["recession_prob"] * 100.0, mode="lines",
-            name="Recession Prob (%)", line=dict(color="#EF4444", width=2.2),
-            fill="tozeroy", fillcolor="rgba(239, 68, 68, 0.14)",
-            hovertemplate="%{x|%Y-%m}: %{y:.1f}%<extra></extra>",
-        ),
-        row=3, col=1,
-    )
+    # Row 3: Recession Probability (Now + optional 3M/6M/12M/18M forward horizons)
+    horizons_to_plot = visible_horizons if visible_horizons is not None else ["Now"]
+    if not horizons_to_plot:
+        horizons_to_plot = ["Now"]
+
+    for h_key in horizons_to_plot:
+        if h_key not in HORIZON_TRACE_STYLES:
+            continue
+        col_name, label, line_style = HORIZON_TRACE_STYLES[h_key]
+        if col_name not in sub.columns or sub[col_name].isna().all():
+            continue
+        trace_kwargs: dict = dict(
+            x=sub["as_of_date"],
+            y=sub[col_name] * 100.0,
+            mode="lines",
+            name=f"Rec. Prob {label} (%)",
+            line=line_style,
+            hovertemplate=f"%{{x|%Y-%m}} ({h_key}): %{{y:.1f}}%<extra></extra>",
+        )
+        if h_key == "Now":
+            trace_kwargs["fill"] = "tozeroy"
+            trace_kwargs["fillcolor"] = "rgba(239, 68, 68, 0.12)"
+        fig.add_trace(go.Scatter(**trace_kwargs), row=3, col=1)
 
     if recession_flags is not None and not recession_flags.empty:
         spans = _extract_binary_spans(sub["as_of_date"], recession_flags)
@@ -796,20 +821,322 @@ def _add_amplitude_envelope(fig: go.Figure, df: pd.DataFrame, label_prefix: str 
     )
 
 
+def _resolve_region_forecast(
+    signals_df: pd.DataFrame,
+    reg: str,
+    end_row: pd.Series,
+    forecast_df: pd.DataFrame | None,
+    region_params: dict[str, dict[str, float]] | None,
+    horizons: int = 18,
+) -> pd.DataFrame:
+    """Return the 18M projection DataFrame for `reg` starting from `end_row['as_of_date']`.
+
+    Uses precomputed rows from `forecast_df` when `forecast_origin_date` matches `end_row`,
+    and falls back to exact causal analytical propagation (`project_cycle_horizon`) when
+    scrubbing historical `end_date` windows.
+    """
+    orig_ts = pd.Timestamp(end_row["as_of_date"])
+
+    if forecast_df is not None and not forecast_df.empty and "forecast_origin_date" in forecast_df.columns:
+        match = forecast_df[
+            (forecast_df["region_code"] == reg)
+            & (pd.to_datetime(forecast_df["forecast_origin_date"]) == orig_ts)
+        ].sort_values("horizon_months")
+        if not match.empty:
+            out = match.copy()
+            out["target_date"] = pd.to_datetime(out["target_date"])
+            return out
+
+    # Causal analytical fallback for historical scrub dates (or when precomputed forecast table is absent)
+    if region_params and reg in region_params:
+        p = region_params[reg]
+    else:
+        hist_reg = signals_df[
+            (signals_df["region_code"] == reg)
+            & (pd.to_datetime(signals_df["as_of_date"]) <= orig_ts)
+        ].sort_values("as_of_date")
+        if not hist_reg.empty:
+            p = fit_damped_cycle_dynamics(
+                hist_reg["cycle_level"].to_numpy(dtype=float),
+                hist_reg["cycle_velocity"].to_numpy(dtype=float),
+            )
+        else:
+            p = DEFAULT_CYCLE_DYNAMICS
+
+    proj = project_cycle_horizon(
+        level=float(end_row["cycle_level"]),
+        velocity=float(end_row["cycle_velocity"]),
+        kalman_var=float(end_row.get("kalman_var", 0.05)),
+        rho=float(p["rho"]),
+        freq_rad=float(p["freq_rad"]),
+        q_var=float(p["q_var"]),
+        horizons=horizons,
+    )
+    proj["forecast_origin_date"] = orig_ts
+    proj["target_date"] = [orig_ts + pd.DateOffset(months=int(h)) for h in proj["horizon_months"]]
+    proj["region_code"] = reg
+    return proj
+
+
+def _add_forecast_origin_divider(fig: go.Figure, origin_ts: pd.Timestamp) -> None:
+    """Draw a crisp vertical dashed divider and header badge at the Forecast Origin date."""
+    fig.add_shape(
+        type="line",
+        x0=origin_ts,
+        x1=origin_ts,
+        y0=0.0,
+        y1=1.0,
+        yref="paper",
+        line=dict(color="rgba(148, 163, 184, 0.80)", width=1.5, dash="dash"),
+    )
+    fig.add_annotation(
+        x=origin_ts,
+        y=1.0,
+        yref="paper",
+        text=f"Forecast Origin ({origin_ts.strftime('%Y-%m')})",
+        showarrow=False,
+        xanchor="left",
+        yanchor="bottom",
+        xshift=6,
+        font=dict(size=10, color="#38BDF8"),
+    )
+
+
+def _add_forecast_cone_and_curve(
+    fig: go.Figure,
+    reg: str,
+    end_row: pd.Series,
+    proj_df: pd.DataFrame,
+    line_color: str,
+    fill_rgba: str,
+    show_cone: bool = True,
+    show_cone_legend: bool = True,
+    line_name: str = "18M Kalman Forecast (Predicted)",
+    show_line_legend: bool = True,
+    legend_group: str | None = None,
+    line_width: float = 2.6,
+    annotate_horizon_end: bool = False,
+) -> None:
+    """Plot the dashed 18M predicted trajectory (anchored seamlessly at h=0) and ±1σ cone."""
+    if proj_df.empty:
+        return
+
+    orig_ts = pd.Timestamp(end_row["as_of_date"])
+    orig_lvl = float(end_row["cycle_level"])
+
+    x_dates = [orig_ts] + list(pd.to_datetime(proj_df["target_date"]))
+    y_pred = [orig_lvl] + proj_df["cycle_level_pred"].astype(float).tolist()
+    y_high = [orig_lvl] + proj_df["level_ci_high"].astype(float).tolist()
+    y_low = [orig_lvl] + proj_df["level_ci_low"].astype(float).tolist()
+
+    if show_cone:
+        fig.add_trace(
+            go.Scatter(
+                x=x_dates,
+                y=y_high,
+                mode="lines",
+                line=dict(width=0),
+                showlegend=False,
+                hoverinfo="skip",
+                legendgroup=legend_group,
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=x_dates,
+                y=y_low,
+                mode="lines",
+                line=dict(width=0),
+                fill="tonexty",
+                fillcolor=fill_rgba,
+                name="±1σ Forecast Uncertainty Cone",
+                showlegend=show_cone_legend,
+                hoverinfo="skip",
+                legendgroup=legend_group,
+            )
+        )
+
+    # Dashed projection line connecting h=0 -> h=18 seamlessly
+    fig.add_trace(
+        go.Scatter(
+            x=x_dates,
+            y=y_pred,
+            mode="lines",
+            name=line_name,
+            line=dict(color=line_color, width=line_width, dash="dash"),
+            showlegend=show_line_legend,
+            legendgroup=legend_group,
+            hoverinfo="skip",
+        )
+    )
+
+    # Rich hover markers on predicted points (h=1..18)
+    pred_customdata = np.stack(
+        [
+            proj_df["horizon_months"].astype(int),
+            proj_df["phase_label_pred"].astype(str),
+            proj_df["phase_angle_pred"].to_numpy(dtype=float),
+            proj_df["amplitude_pred"].to_numpy(dtype=float),
+            proj_df["cycle_level_pred"].to_numpy(dtype=float),
+            proj_df["forecast_std"].to_numpy(dtype=float),
+        ],
+        axis=-1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=pd.to_datetime(proj_df["target_date"]),
+            y=proj_df["cycle_level_pred"],
+            mode="markers",
+            marker=dict(size=5, color=line_color, opacity=0.0),
+            customdata=pred_customdata,
+            hovertemplate=(
+                f"<b>{reg} Forecast</b> — %{{x|%Y-%m}} (+%{{customdata[0]}}M)<br>"
+                "Predicted Stage: %{customdata[1]}<br>"
+                "Predicted Angle: %{customdata[2]:.1f}° | Amp: %{customdata[3]:.2f}<br>"
+                "Predicted Level: %{customdata[4]:+.2f} ± %{customdata[5]:.2f} (1σ)"
+                "<extra></extra>"
+            ),
+            showlegend=False,
+            legendgroup=legend_group,
+            name=f"{reg} Forecast Hover",
+        )
+    )
+
+    if annotate_horizon_end:
+        last_fc = proj_df.iloc[-1]
+        last_ts = pd.Timestamp(last_fc["target_date"])
+        last_lvl = float(last_fc["cycle_level_pred"])
+        last_amp = float(last_fc["amplitude_pred"])
+        horizon_num = int(last_fc["horizon_months"])
+        if last_amp < 0.30:
+            callout_text = (
+                f"<b>+{horizon_num}M Near-Trend (Low Conviction)</b><br>"
+                f"{float(last_fc['phase_angle_pred']):.0f}° · r={last_amp:.2f} · ±{float(last_fc['forecast_std']):.2f}σ"
+            )
+        else:
+            callout_text = (
+                f"<b>+{horizon_num}M</b>: {last_fc['phase_label_pred']}<br>"
+                f"{float(last_fc['phase_angle_pred']):.0f}° · r={last_amp:.2f} · ±{float(last_fc['forecast_std']):.2f}σ"
+            )
+        fig.add_trace(
+            go.Scatter(
+                x=[last_ts],
+                y=[last_lvl],
+                mode="markers",
+                marker=dict(
+                    symbol="diamond-open",
+                    size=9,
+                    color=line_color,
+                    line=dict(color=line_color, width=2.0),
+                ),
+                showlegend=False,
+                hoverinfo="skip",
+            )
+        )
+        fig.add_annotation(
+            x=last_ts,
+            y=last_lvl,
+            text=callout_text,
+            showarrow=True,
+            arrowhead=2,
+            ax=14,
+            ay=-34 if last_lvl >= 0 else 34,
+            font=dict(size=9),
+            bgcolor="rgba(15, 23, 42, 0.78)",
+            bordercolor=line_color,
+            borderwidth=1,
+            borderpad=3,
+        )
+
+
+def build_recession_term_structure_chart(
+    row: pd.Series,
+    region_label: str,
+    as_of_label: str,
+) -> go.Figure:
+    """Compact dark/light-adaptive Recession Risk Term Structure bar chart (Now -> 18M)."""
+    horizon_defs = [
+        ("Now", "recession_prob"),
+        ("3M", "rec_prob_3m"),
+        ("6M", "rec_prob_6m"),
+        ("12M", "rec_prob_12m"),
+        ("18M", "rec_prob_18m"),
+    ]
+    labels: list[str] = []
+    values: list[float] = []
+    colors: list[str] = []
+
+    for h_lbl, col in horizon_defs:
+        if col in row.index and pd.notna(row[col]):
+            pct = float(row[col]) * 100.0
+            labels.append(h_lbl)
+            values.append(pct)
+            if pct >= 35.0:
+                colors.append("#EF4444")
+            elif pct >= 20.0:
+                colors.append("#F59E0B")
+            else:
+                colors.append("#10B981")
+
+    fig = go.Figure()
+    if labels:
+        fig.add_trace(
+            go.Bar(
+                x=labels,
+                y=values,
+                marker=dict(color=colors, line=dict(width=0)),
+                text=[f"{v:.1f}%" for v in values],
+                textposition="outside",
+                hovertemplate="%{x} Horizon: %{y:.1f}% contraction risk<extra></extra>",
+                showlegend=False,
+            )
+        )
+        fig.add_hline(
+            y=35.0,
+            line_dash="dot",
+            line_width=1.0,
+            line_color="rgba(239, 68, 68, 0.55)",
+        )
+
+    y_top = max(50.0, (max(values) * 1.25) if values else 50.0)
+    fig.update_layout(
+        title=dict(
+            text=f"Recession Risk Term Structure — {region_label} ({as_of_label})",
+            font=dict(size=13),
+        ),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        height=210,
+        margin=dict(l=42, r=18, t=42, b=32),
+        xaxis=dict(title="", showgrid=False),
+        yaxis=dict(
+            title="Prob (%)",
+            range=[0, min(105.0, y_top)],
+            showgrid=True,
+            gridcolor="rgba(128,128,128,0.16)",
+        ),
+    )
+    return fig
+
+
 def build_sine_wave_cycle_chart(
     signals_df: pd.DataFrame,
     start_date: pd.Timestamp,
     end_date: pd.Timestamp,
     selected_regions: list[str],
     show_envelope: bool = True,
+    show_forecast: bool = False,
+    forecast_df: pd.DataFrame | None = None,
+    region_params: dict[str, dict[str, float]] | None = None,
+    forecast_horizons: int = 18,
 ) -> go.Figure:
-    """Tab 1 alternate Sine-Wave Cycle View across a user-selected [start_date, end_date] window.
+    """Tab 1 alternate Sine-Wave Cycle View across `[start_date, end_date]` + optional 18M forecast.
 
     - Single-region mode: Contiguous phase-colored segments with soft fill-to-zero,
       optional ±amplitude (`±r_t`) impact envelope, turning-point quadrant markers,
-      and Start/End pins.
-    - Multi-region mode: Uncluttered region-colored waves with Start/End pins and
-      optional `GLOBAL_SYNC` ±amplitude envelope when present.
+      Start/End pins, and optional dashed 18M Kalman projection with widening ±1σ cone.
+    - Multi-region mode: Uncluttered region-colored waves with Start/End pins,
+      optional `GLOBAL_SYNC` ±amplitude envelope, and optional dashed 18M forecast overlays.
     """
     fig = go.Figure()
     start_ts = pd.Timestamp(start_date)
@@ -989,12 +1316,49 @@ def build_sine_wave_cycle_chart(
             borderpad=4,
         )
 
+        if show_forecast:
+            # Explicit legend marker contrasting solid realized history vs dashed 18M prediction
+            fig.add_trace(
+                go.Scatter(
+                    x=[None],
+                    y=[None],
+                    mode="lines",
+                    name="Historical (Realized)",
+                    line=dict(color="#94A3B8", width=2.8, dash="solid"),
+                    hoverinfo="skip",
+                )
+            )
+            proj_df = _resolve_region_forecast(
+                signals_df=signals_df,
+                reg=reg,
+                end_row=end_row,
+                forecast_df=forecast_df,
+                region_params=region_params,
+                horizons=forecast_horizons,
+            )
+            _add_forecast_origin_divider(fig, pd.Timestamp(end_row["as_of_date"]))
+            _add_forecast_cone_and_curve(
+                fig=fig,
+                reg=reg,
+                end_row=end_row,
+                proj_df=proj_df,
+                line_color="#38BDF8",
+                fill_rgba="rgba(56, 189, 248, 0.16)",
+                show_cone=True,
+                show_cone_legend=True,
+                line_name="18M Kalman Forecast (Predicted)",
+                show_line_legend=True,
+                line_width=2.8,
+                annotate_horizon_end=True,
+            )
+
+        suffix = f" + {forecast_horizons}M Kalman Forecast" if show_forecast else ""
         title = (
             f"{r_df['region_name'].iloc[0]} ({reg}) — Sine-Wave Cycle View "
-            f"({start_ts.strftime('%Y-%m')} → {end_ts.strftime('%Y-%m')})"
+            f"({start_ts.strftime('%Y-%m')} → {end_ts.strftime('%Y-%m')}{suffix})"
         )
     else:
-        # Multi-region comparison mode (uncluttered lines + Start/End pins)
+        # Multi-region comparison mode (uncluttered lines + Start/End pins + optional 18M forecasts)
         if show_envelope and GLOBAL_SYNC_CODE in active_regions:
             g_df = sub[sub["region_code"] == GLOBAL_SYNC_CODE].sort_values("as_of_date")
             if not g_df.empty:
@@ -1004,6 +1368,14 @@ def build_sine_wave_cycle_chart(
             active_regions,
             key=lambda r: (r in (GLOBAL_SYNC_CODE, "G20"), r),
         )
+        cone_target = (
+            GLOBAL_SYNC_CODE
+            if GLOBAL_SYNC_CODE in ordered
+            else ("G20" if "G20" in ordered else (ordered[0] if len(ordered) <= 3 else None))
+        )
+        added_forecast_legend = False
+        divider_origin: pd.Timestamp | None = None
+
         for reg in ordered:
             r_df = sub[sub["region_code"] == reg].sort_values("as_of_date").reset_index(drop=True)
             if r_df.empty:
@@ -1040,10 +1412,11 @@ def build_sine_wave_cycle_chart(
                     hoverinfo="skip",
                 )
             )
+            end_row = r_df.iloc[-1]
             fig.add_trace(
                 go.Scatter(
-                    x=[r_df["as_of_date"].iloc[-1]],
-                    y=[float(r_df["cycle_level"].iloc[-1])],
+                    x=[end_row["as_of_date"]],
+                    y=[float(end_row["cycle_level"])],
                     mode="markers",
                     marker=dict(
                         symbol="diamond" if reg == GLOBAL_SYNC_CODE else "circle",
@@ -1057,9 +1430,43 @@ def build_sine_wave_cycle_chart(
                 )
             )
 
+            if show_forecast:
+                orig_ts = pd.Timestamp(end_row["as_of_date"])
+                if divider_origin is None or orig_ts > divider_origin:
+                    divider_origin = orig_ts
+                proj_df = _resolve_region_forecast(
+                    signals_df=signals_df,
+                    reg=reg,
+                    end_row=end_row,
+                    forecast_df=forecast_df,
+                    region_params=region_params,
+                    horizons=forecast_horizons,
+                )
+                is_cone_reg = reg == cone_target
+                _add_forecast_cone_and_curve(
+                    fig=fig,
+                    reg=reg,
+                    end_row=end_row,
+                    proj_df=proj_df,
+                    line_color=color,
+                    fill_rgba="rgba(6, 182, 212, 0.13)",
+                    show_cone=is_cone_reg,
+                    show_cone_legend=is_cone_reg,
+                    line_name="18M Kalman Forecast (Predicted)" if not added_forecast_legend else f"{reg} Forecast",
+                    show_line_legend=not added_forecast_legend,
+                    legend_group=reg,
+                    line_width=2.6 if is_glob else 1.7,
+                    annotate_horizon_end=False,
+                )
+                added_forecast_legend = True
+
+        if show_forecast and divider_origin is not None:
+            _add_forecast_origin_divider(fig, divider_origin)
+
+        suffix = f" + {forecast_horizons}M Forecast" if show_forecast else ""
         title = (
             f"Multi-Region Sine-Wave Cycle View ({len(active_regions)} Regions, "
-            f"{start_ts.strftime('%Y-%m')} → {end_ts.strftime('%Y-%m')})"
+            f"{start_ts.strftime('%Y-%m')} → {end_ts.strftime('%Y-%m')}{suffix})"
         )
 
     # Subtle annotation for the Near-Trend / Low Conviction (±0.30) horizontal band
@@ -1075,10 +1482,12 @@ def build_sine_wave_cycle_chart(
     )
 
     _apply_transparent_layout(fig, title=title, yaxis_title="Filtered Cycle Level (x_t)")
+    # Place the horizontal legend cleanly below the x-axis with generous bottom margin so
+    # multi-row 13-region legends never collide with the chart title or Forecast Origin badge.
     fig.update_layout(
-        height=560,
+        height=610,
         hovermode="x unified",
-        margin=dict(l=52, r=28, t=96, b=48),
-        legend=dict(orientation="h", yanchor="bottom", y=1.06, xanchor="center", x=0.5),
+        margin=dict(l=52, r=28, t=72, b=118),
+        legend=dict(orientation="h", yanchor="top", y=-0.16, xanchor="left", x=0.0),
     )
     return fig

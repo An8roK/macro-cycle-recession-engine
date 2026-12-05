@@ -1,4 +1,4 @@
-"""BigQuery Gold signal contract publisher (`an8rok-labs.signals_macro.v1_cycle_phase_monthly`)."""
+"""BigQuery Gold signal contract publishers (`v1_cycle_phase_monthly` & `v1_cycle_forecast_monthly`)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import os
 from datetime import date, datetime, timezone
 
 import pandas as pd
+from google.api_core.exceptions import NotFound
 from google.cloud import bigquery
 from pydantic import BaseModel, Field
 
@@ -15,6 +16,7 @@ logger = logging.getLogger(__name__)
 GCP_PROJECT_ID: str = os.getenv("GCP_PROJECT_ID", "an8rok-labs")
 SIGNALS_DATASET: str = os.getenv("SIGNALS_MACRO_DATASET", "signals_macro")
 SIGNALS_TABLE: str = os.getenv("SIGNALS_MACRO_TABLE", "v1_cycle_phase_monthly")
+FORECAST_TABLE: str = os.getenv("SIGNALS_FORECAST_TABLE", "v1_cycle_forecast_monthly")
 # Co-located with `equity_raw`, `equity_core`, and `equity_marts` in multi-region `US`
 # so cross-dataset joins from `portfolio-optimizer` work with zero location errors.
 SIGNALS_LOCATION: str = os.getenv("SIGNALS_MACRO_LOCATION", "US")
@@ -33,6 +35,10 @@ CONTRACT_COLUMNS: tuple[str, ...] = (
     "inflation_z",
     "kalman_var",
     "recession_prob",
+    "rec_prob_3m",
+    "rec_prob_6m",
+    "rec_prob_12m",
+    "rec_prob_18m",
     "global_sync_index",
     "model_version",
     "published_at",
@@ -52,14 +58,56 @@ CONTRACT_BQ_SCHEMA: list[bigquery.SchemaField] = [
     bigquery.SchemaField("inflation_z", "FLOAT64", mode="REQUIRED"),
     bigquery.SchemaField("kalman_var", "FLOAT64", mode="REQUIRED"),
     bigquery.SchemaField("recession_prob", "FLOAT64", mode="REQUIRED"),
+    bigquery.SchemaField("rec_prob_3m", "FLOAT64", mode="REQUIRED"),
+    bigquery.SchemaField("rec_prob_6m", "FLOAT64", mode="REQUIRED"),
+    bigquery.SchemaField("rec_prob_12m", "FLOAT64", mode="REQUIRED"),
+    bigquery.SchemaField("rec_prob_18m", "FLOAT64", mode="REQUIRED"),
     bigquery.SchemaField("global_sync_index", "FLOAT64", mode="REQUIRED"),
+    bigquery.SchemaField("model_version", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("published_at", "TIMESTAMP", mode="REQUIRED"),
+]
+
+FORECAST_COLUMNS: tuple[str, ...] = (
+    "forecast_origin_date",
+    "target_date",
+    "horizon_months",
+    "region_code",
+    "region_name",
+    "is_aggregate",
+    "cycle_level_pred",
+    "cycle_velocity_pred",
+    "phase_angle_pred",
+    "amplitude_pred",
+    "phase_label_pred",
+    "forecast_std",
+    "level_ci_low",
+    "level_ci_high",
+    "model_version",
+    "published_at",
+)
+
+FORECAST_BQ_SCHEMA: list[bigquery.SchemaField] = [
+    bigquery.SchemaField("forecast_origin_date", "DATE", mode="REQUIRED"),
+    bigquery.SchemaField("target_date", "DATE", mode="REQUIRED"),
+    bigquery.SchemaField("horizon_months", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("region_code", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("region_name", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("is_aggregate", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("cycle_level_pred", "FLOAT64", mode="REQUIRED"),
+    bigquery.SchemaField("cycle_velocity_pred", "FLOAT64", mode="REQUIRED"),
+    bigquery.SchemaField("phase_angle_pred", "FLOAT64", mode="REQUIRED"),
+    bigquery.SchemaField("amplitude_pred", "FLOAT64", mode="REQUIRED"),
+    bigquery.SchemaField("phase_label_pred", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("forecast_std", "FLOAT64", mode="REQUIRED"),
+    bigquery.SchemaField("level_ci_low", "FLOAT64", mode="REQUIRED"),
+    bigquery.SchemaField("level_ci_high", "FLOAT64", mode="REQUIRED"),
     bigquery.SchemaField("model_version", "STRING", mode="REQUIRED"),
     bigquery.SchemaField("published_at", "TIMESTAMP", mode="REQUIRED"),
 ]
 
 
 class MacroPhaseRecord(BaseModel):
-    """Exact 16-column Gold signal contract record for `signals_macro.v1_cycle_phase_monthly`."""
+    """Exact 20-column Gold signal contract record for `signals_macro.v1_cycle_phase_monthly`."""
 
     as_of_date: date
     region_code: str = Field(..., min_length=2, max_length=24)
@@ -74,18 +122,43 @@ class MacroPhaseRecord(BaseModel):
     inflation_z: float
     kalman_var: float = Field(..., ge=0.0)
     recession_prob: float = Field(..., ge=0.0, le=1.0)
+    rec_prob_3m: float = Field(..., ge=0.0, le=1.0)
+    rec_prob_6m: float = Field(..., ge=0.0, le=1.0)
+    rec_prob_12m: float = Field(..., ge=0.0, le=1.0)
+    rec_prob_18m: float = Field(..., ge=0.0, le=1.0)
     global_sync_index: float = Field(..., ge=0.0, le=1.0)
+    model_version: str = Field(..., min_length=2, max_length=32)
+    published_at: datetime
+
+
+class MacroForecastRecord(BaseModel):
+    """Exact 16-column Gold forecast contract record for `signals_macro.v1_cycle_forecast_monthly`."""
+
+    forecast_origin_date: date
+    target_date: date
+    horizon_months: int = Field(..., ge=1, le=60)
+    region_code: str = Field(..., min_length=2, max_length=24)
+    region_name: str = Field(..., min_length=2, max_length=80)
+    is_aggregate: bool
+    cycle_level_pred: float
+    cycle_velocity_pred: float
+    phase_angle_pred: float = Field(..., ge=0.0, lt=360.0)
+    amplitude_pred: float = Field(..., ge=0.0)
+    phase_label_pred: str = Field(..., min_length=3, max_length=64)
+    forecast_std: float = Field(..., gt=0.0)
+    level_ci_low: float
+    level_ci_high: float
     model_version: str = Field(..., min_length=2, max_length=32)
     published_at: datetime
 
 
 def build_validated_contract_df(
     panel_df: pd.DataFrame,
-    model_version: str = "v2.0.0",
+    model_version: str = "v2.1.0",
     published_at: datetime | None = None,
     validate_sample: int | None = None,
 ) -> pd.DataFrame:
-    """Shape and strictly validate the 16-column Gold contract DataFrame via Pydantic."""
+    """Shape and strictly validate the 20-column Gold contract DataFrame via Pydantic."""
     pub_ts = published_at or datetime.now(timezone.utc)
     work = panel_df.copy()
     work["model_version"] = model_version
@@ -109,6 +182,10 @@ def build_validated_contract_df(
         "inflation_z",
         "kalman_var",
         "recession_prob",
+        "rec_prob_3m",
+        "rec_prob_6m",
+        "rec_prob_12m",
+        "rec_prob_18m",
         "global_sync_index",
     )
     for fcol in float_cols:
@@ -122,8 +199,15 @@ def build_validated_contract_df(
 
     if not ((out["phase_angle_deg"] >= 0.0) & (out["phase_angle_deg"] < 360.0)).all():
         raise ValueError("phase_angle_deg out of [0, 360) bounds.")
-    if not ((out["recession_prob"] >= 0.0) & (out["recession_prob"] <= 1.0)).all():
-        raise ValueError("recession_prob out of [0, 1] bounds.")
+    for pcol in ("recession_prob", "rec_prob_3m", "rec_prob_6m", "rec_prob_12m", "rec_prob_18m"):
+        if not ((out[pcol] >= 0.0) & (out[pcol] <= 1.0)).all():
+            raise ValueError(f"{pcol} out of [0, 1] bounds.")
+    if not (
+        (out["rec_prob_3m"] <= out["rec_prob_6m"] + 1e-12)
+        & (out["rec_prob_6m"] <= out["rec_prob_12m"] + 1e-12)
+        & (out["rec_prob_12m"] <= out["rec_prob_18m"] + 1e-12)
+    ).all():
+        raise ValueError("Forward recession probabilities violate cumulative monotonicity.")
     if not ((out["global_sync_index"] >= 0.0) & (out["global_sync_index"] <= 1.0)).all():
         raise ValueError("global_sync_index out of [0, 1] bounds.")
     if not (out["amplitude"] >= 0.0).all() or not (out["kalman_var"] >= 0.0).all():
@@ -141,19 +225,81 @@ def build_validated_contract_df(
     return out.sort_values(["region_code", "as_of_date"]).reset_index(drop=True)
 
 
+def build_validated_forecast_df(
+    forecast_df: pd.DataFrame,
+    model_version: str = "v2.1.0",
+    published_at: datetime | None = None,
+    validate_sample: int | None = None,
+) -> pd.DataFrame:
+    """Shape and strictly validate the 16-column 18M Kalman Forecast contract DataFrame."""
+    pub_ts = published_at or datetime.now(timezone.utc)
+    work = forecast_df.copy()
+    work["model_version"] = model_version
+    work["published_at"] = pd.Timestamp(pub_ts)
+
+    missing_cols = [c for c in FORECAST_COLUMNS if c not in work.columns]
+    if missing_cols:
+        raise ValueError(f"Forecast DataFrame missing required columns: {missing_cols}")
+
+    out = work[list(FORECAST_COLUMNS)].copy()
+    out["forecast_origin_date"] = pd.to_datetime(out["forecast_origin_date"]).dt.date
+    out["target_date"] = pd.to_datetime(out["target_date"]).dt.date
+    out["horizon_months"] = out["horizon_months"].astype("int64")
+    out["published_at"] = pd.to_datetime(out["published_at"], utc=True)
+    out["is_aggregate"] = out["is_aggregate"].astype("bool")
+    for str_col in ("region_code", "region_name", "phase_label_pred", "model_version"):
+        out[str_col] = out[str_col].astype(str)
+    for fcol in (
+        "cycle_level_pred",
+        "cycle_velocity_pred",
+        "phase_angle_pred",
+        "amplitude_pred",
+        "forecast_std",
+        "level_ci_low",
+        "level_ci_high",
+    ):
+        out[fcol] = out[fcol].astype("float64")
+
+    null_counts = out.isna().sum()
+    bad_nulls = null_counts[null_counts > 0]
+    if not bad_nulls.empty:
+        raise ValueError(f"Null values found in forecast contract columns: {bad_nulls.to_dict()}")
+
+    if not ((out["phase_angle_pred"] >= 0.0) & (out["phase_angle_pred"] < 360.0)).all():
+        raise ValueError("phase_angle_pred out of [0, 360) bounds.")
+    if not (out["amplitude_pred"] >= 0.0).all() or not (out["forecast_std"] > 0.0).all():
+        raise ValueError("Invalid amplitude_pred or non-positive forecast_std detected.")
+    if not (out["level_ci_low"] <= out["level_ci_high"]).all():
+        raise ValueError("level_ci_low exceeds level_ci_high.")
+
+    records_to_check = (
+        out.head(validate_sample).to_dict(orient="records")
+        if validate_sample is not None
+        else out.to_dict(orient="records")
+    )
+    for rec in records_to_check:
+        MacroForecastRecord.model_validate(rec)
+
+    return out.sort_values(["region_code", "forecast_origin_date", "horizon_months"]).reset_index(
+        drop=True
+    )
+
+
 class SignalsMacroPublisher:
-    """Publishes and reads `an8rok-labs.signals_macro.v1_cycle_phase_monthly` (batch WRITE_TRUNCATE)."""
+    """Publishes and reads `v1_cycle_phase_monthly` & `v1_cycle_forecast_monthly` (batch WRITE_TRUNCATE)."""
 
     def __init__(
         self,
         project_id: str = GCP_PROJECT_ID,
         dataset_id: str = SIGNALS_DATASET,
         table_id: str = SIGNALS_TABLE,
+        forecast_table_id: str = FORECAST_TABLE,
         location: str = SIGNALS_LOCATION,
     ) -> None:
         self.project_id = project_id
         self.dataset_id = dataset_id
         self.table_id = table_id
+        self.forecast_table_id = forecast_table_id
         self.location = location
         self.client = bigquery.Client(project=project_id, location=location)
 
@@ -164,6 +310,10 @@ class SignalsMacroPublisher:
     @property
     def full_table_id(self) -> str:
         return f"{self.project_id}.{self.dataset_id}.{self.table_id}"
+
+    @property
+    def full_forecast_table_id(self) -> str:
+        return f"{self.project_id}.{self.dataset_id}.{self.forecast_table_id}"
 
     def ensure_dataset(self) -> bigquery.Dataset:
         dataset = bigquery.Dataset(self.full_dataset_id)
@@ -221,9 +371,36 @@ class SignalsMacroPublisher:
         )
         return int(table.num_rows)
 
+    def publish_forecasts(self, forecast_df: pd.DataFrame) -> int:
+        """Atomically overwrite `signals_macro.v1_cycle_forecast_monthly` via WRITE_TRUNCATE."""
+        self.ensure_dataset()
+        job_config = bigquery.LoadJobConfig(
+            schema=FORECAST_BQ_SCHEMA,
+            write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
+            clustering_fields=["region_code", "forecast_origin_date"],
+        )
+        load_job = self.client.load_table_from_dataframe(
+            forecast_df,
+            self.full_forecast_table_id,
+            job_config=job_config,
+            location=self.location,
+        )
+        load_job.result()
+        table = self.client.get_table(self.full_forecast_table_id)
+        logger.info(
+            "Published %d forecast rows into %s (location=%s, clustered by region_code, forecast_origin_date).",
+            table.num_rows,
+            self.full_forecast_table_id,
+            self.location,
+        )
+        return int(table.num_rows)
+
     def read_signals(self) -> pd.DataFrame:
-        """Read the full published Gold contract table for the Streamlit dashboard."""
-        cols = ", ".join(CONTRACT_COLUMNS)
+        """Read the published Gold contract table, gracefully tolerating v2.0 16-column tables."""
+        table = self.client.get_table(self.full_table_id)
+        available = {f.name for f in table.schema}
+        select_cols = [c for c in CONTRACT_COLUMNS if c in available]
+        cols = ", ".join(select_cols)
         sql = f"""
             SELECT {cols}
             FROM `{self.full_table_id}`
@@ -234,6 +411,26 @@ class SignalsMacroPublisher:
         )
         if not df.empty:
             df["as_of_date"] = pd.to_datetime(df["as_of_date"])
+        return df
+
+    def read_forecasts(self) -> pd.DataFrame:
+        """Read `v1_cycle_forecast_monthly`, returning empty DataFrame if table does not exist yet."""
+        try:
+            self.client.get_table(self.full_forecast_table_id)
+        except NotFound:
+            return pd.DataFrame()
+        cols = ", ".join(FORECAST_COLUMNS)
+        sql = f"""
+            SELECT {cols}
+            FROM `{self.full_forecast_table_id}`
+            ORDER BY region_code, forecast_origin_date, horizon_months
+        """
+        df = self.client.query(sql, location=self.location).to_dataframe(
+            create_bqstorage_client=False
+        )
+        if not df.empty:
+            df["forecast_origin_date"] = pd.to_datetime(df["forecast_origin_date"])
+            df["target_date"] = pd.to_datetime(df["target_date"])
         return df
 
     def get_contract_metadata(self) -> dict[str, object]:

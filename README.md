@@ -1,19 +1,20 @@
-# Global Business Cycle & Sine-Curve Phase Engine (`macro-recession-predictor` v2)
+# Global Business Cycle & Sine-Curve Phase Engine (`macro-recession-predictor` v2.1)
 
 > **Live Cloud Run Dashboard:** [https://macro-recession-predictor-371024701820.us-west1.run.app](https://macro-recession-predictor-371024701820.us-west1.run.app)
 
-A standalone, strictly causal **Global Business Cycle & 360° Sine-Curve Phase Engine** tracking **10 major economies** (`USA`, `CHN`, `IND`, `DEU`, `JPN`, `GBR`, `FRA`, `BRA`, `CAN`, `KOR`), official OECD aggregates (`G20`, `G4E`), and a GDP-weighted **Global Vector Composite (`GLOBAL_SYNC`)** from `1970–Present`. Built as both an institutional macro dashboard on Google Cloud Run (`us-west1`) and a Hub-and-Spoke **BigQuery Gold Signal Contract** (`an8rok-labs.signals_macro.v1_cycle_phase_monthly`, location `US`) for downstream cross-dataset joins with `portfolio-optimizer`.
+A standalone, strictly causal **Global Business Cycle, Multi-Horizon Recession Risk & 18-Month Sine-Curve Forecast Engine** tracking **10 major economies** (`USA`, `CHN`, `IND`, `DEU`, `JPN`, `GBR`, `FRA`, `BRA`, `CAN`, `KOR`), official OECD aggregates (`G20`, `G4E`), and a GDP-weighted **Global Vector Composite (`GLOBAL_SYNC`)** from `1970–Present`. Built as both an institutional macro dashboard on Google Cloud Run (`us-west1`) and a Hub-and-Spoke **BigQuery Gold Signal Contract** (`an8rok-labs.signals_macro.v1_cycle_phase_monthly` + companion `v1_cycle_forecast_monthly`, location `US`) for downstream cross-dataset joins with `portfolio-optimizer`.
 
 ---
 
 ## Dashboard Preview (Live Dark Mode)
 
-### 1. 360° Global Business Cycle Clock & Sine-Wave Cycle View
-Tab 1 includes an interactive view switcher between the flagship **360° Polar Clock** (6-month trailing comet tails, `r = 0.30` near-trend ring, single-date scrubber) and the **Sine-Wave Cycle View** (two-point business-cycle range slider, bidirectional `Start Month` / `End Month` dropdowns, 1-click regime presets, contiguous 4-quadrant phase fills, and optional `±r_t` amplitude impact envelope).
+### 1. 360° Global Business Cycle Clock, Sine-Wave 18M Forecast & Term Structure
+Tab 1 includes an interactive view switcher between the flagship **360° Polar Clock** (6-month trailing comet tails, `r = 0.30` near-trend ring, single-date scrubber) and the **Sine-Wave Cycle View** (two-point business-cycle range slider, bidirectional `Start Month` / `End Month` dropdowns, 1-click regime presets, contiguous 4-quadrant phase fills, optional `±r_t` amplitude envelope, and a toggleable **18M Analytical Kalman Forecast** with widening `±1σ` uncertainty cone, `"Forecast Origin"` divider, and low-conviction callout guard when `r < 0.30`), paired with a **Recession Risk Term Structure (`Now → 18M`)** strip and chart synced to the active date and region.
 
 ![Global Business Cycle Clock](docs/screenshots/tab1_global_cycle_clock.png)
 
-### 2. Regional Sine-Curve Deep Dive & Kalman Uncertainty
+### 2. Regional Sine-Curve Deep Dive & Multi-Horizon Risk Overlays
+Tab 2 pairs the 3-panel filtered Kalman cycle, phase/inflation momentum, and recession probability deep dive with a `Now | 3M | 6M | 12M | 18M` recession term-structure strip and toggleable forward-horizon probability overlays (`Now`, `3M`, `6M`, `12M`, `18M`) against shaded NBER / OECD contraction bands.
 ![Regional Sine-Curve Deep Dive](docs/screenshots/tab2_regional_sine_deep_dive.png)
 
 ### 3. Multi-Region Divergence & Global Synchronization Index (`R_t`)
@@ -37,11 +38,12 @@ flowchart LR
         REG["config/regions.yaml (Declarative Registry)"]
         KF["One-Sided Kalman Filter (filtered_state ONLY)"]
         GS["GLOBAL_SYNC Circular Composite & R_t"]
-        RB["Amplitude-Weighted OOS Recession Bridge"]
+        RB["Multi-Horizon OOS Recession Bridge (Now–18M)"]
+        FC["18M Analytical Kalman Forecast Cone"]
     end
 
     subgraph GCP["Google Cloud Platform (an8rok-labs)"]
-        BQ["BigQuery Gold Contract (US): signals_macro.v1_cycle_phase_monthly"]
+        BQ["BigQuery Gold Contracts (US): v1_cycle_phase_monthly & v1_cycle_forecast_monthly"]
         CRS["Cloud Run Service (us-west1): Streamlit + Plotly UI"]
         PO["Downstream Consumer: portfolio-optimizer"]
     end
@@ -50,8 +52,8 @@ flowchart LR
     OECD --> KF
     BIS --> KF
     FRED --> KF
-    KF --> GS --> RB
-    RB -->|"Atomic WRITE_TRUNCATE (Clustered: region_code, as_of_date)"| BQ
+    KF --> GS --> RB --> FC
+    FC -->|"Atomic WRITE_TRUNCATE (Clustered Tables)"| BQ
     BQ -->|"Cached Reads (TTL 1h)"| CRS
     BQ -->|"Read-Only Gold Contract (roles/bigquery.dataViewer)"| PO
 ```
@@ -63,15 +65,18 @@ flowchart LR
 - **One-Sided Kalman State-Space Filter (`core/cycle/kalman_phase.py`):** Runs `statsmodels` `UnobservedComponents(..., level="local linear trend").filter(FIXED_PARAMS)` using fixed structural variance ratios and extracting **ONLY one-sided filtered states** (`filtered_state`, `filtered_state_cov`) — never two-sided `smoothed` states and never full-sample MLE refitting. All activity and inflation z-scores use strictly causal expanding/rolling windows up to time `t`.
 - **Clockwise 360° Polar Coordinates & 8 Granular Stages:** Standardized filtered level `x_t` and velocity `x_dot_t` map to `phase_angle_deg = degrees(atan2(x_dot_t, x_t)) % 360` and `amplitude = hypot(x_t, x_dot_t)`, rotating clockwise through 8 stages (`Initial Recovery [135–180°]` → `Early Upswing [90–135°]` → `Mid Expansion [45–90°]` → `Late Upswing / Peak [0–45°]` → `Early Slowdown [315–360°]` → `Late Slowdown [270–315°]` → `Accelerating Contraction [225–270°]` → `Deep Contraction / Trough [180–225°]`).
 - **Global Vector Composite & Synchronization Index (`core/cycle/global_composite.py`):** Computes the GDP-weighted circular mean phase angle across active non-aggregate countries plus `R_t = || sum(w_i * unit_vector(theta_{i,t})) ||` in `[0, 1]` (`1.0` = synchronized global boom/bust; low `R_t` = regional divergence).
-- **Calibrated Amplitude-Weighted Recession Bridge (`core/cycle/recession_bridge.py`):**
+- **Calibrated Multi-Horizon Recession Bridge (`core/cycle/recession_bridge.py`):**
   - Uses amplitude-weighted Cartesian state features (`cycle_level`, `cycle_velocity`, `cycle_level * cycle_velocity`, `amplitude`, plus optional US `T10Y2Y` & `BAMLH0A0HYM2`) with L2 regularization (`C=0.5`) — preventing polar-origin probability blow-ups when `amplitude < 0.30`.
-  - Harmonizes cross-country targets: `USA` validates against official NBER `USREC` (`11.4%` base rate), while international economies and `G20` target below-trend OECD CLI peak-to-trough contractions (`CLI < 99.5` or `cycle_level < -0.35`, base rates `12.4%–20.3%`) under a strict `+6M` turning-point embargo.
-  - Reports both standard OOS and **1-month lagged OOS (`p_{t-1}` vs `y_t`)** ROC-AUC and Brier Score to confirm durability under real-world OECD release lags.
+  - Produces contemporaneous `recession_prob` (`Now`) plus cumulative forward contraction probabilities `rec_prob_3m`, `rec_prob_6m`, `rec_prob_12m`, and `rec_prob_18m` under strict `s <= t - h` causal embargo (plus `+6M` Bry-Boschan buffer for international CLI contractions) with exact PAVA isotonic monotonicity (`3M <= 6M <= 12M <= 18M`).
+  - Harmonizes cross-country targets: `USA` validates against official NBER `USREC` (`11.4%` contemporaneous base rate), while international economies and `G20` target below-trend OECD CLI peak-to-trough contractions (`CLI < 99.5` or `cycle_level < -0.35`, base rates `12.4%–20.3%`).
+  - Cross-region OOS mean ROC-AUC / Brier: **Now** `0.914 / 0.083`, **3M** `0.876 / 0.104`, **6M** `0.832 / 0.135`, **12M** `0.737 / 0.197`, **18M** `0.668 / 0.236`.
+- **18-Month Analytical Damped-Harmonic Forecast (`core/cycle/kalman_forecast.py`):** Fits per-region clockwise damped rotation dynamics `(rho, freq_rad, q_var)` and propagates `s_{t+h|t} = T^h s_{t|t}` and `P_{t+h|t} = T P_{t+h-1|t} T' + Q` for `h = 1..18`, guaranteeing exact `h=0` continuity, clockwise phase progression, smooth amplitude damping, and monotonically expanding `±1σ` uncertainty cones.
 
 ---
 
-## BigQuery Gold Signal Contract (`an8rok-labs.signals_macro.v1_cycle_phase_monthly`)
+## BigQuery Gold Signal Contracts (`an8rok-labs.signals_macro`)
 
+### 1. Historical Signals (`v1_cycle_phase_monthly` — 20 Columns)
 - **Location:** `US` | **Write Mode:** Atomic `WRITE_TRUNCATE` | **Clustering:** `region_code, as_of_date` | **Published Coverage:** `7,839` rows across `13` regions (`1970-01-01` → `2026-10-01`)
 
 | # | Column | BigQuery Type | Description |
@@ -88,10 +93,15 @@ flowchart LR
 | 10 | `phase_label` | `STRING` | One of 8 granular clockwise business-cycle stages |
 | 11 | `inflation_z` | `FLOAT64` | Causal 60-month rolling z-score of regional CPI YoY inflation |
 | 12 | `kalman_var` | `FLOAT64` | One-sided filtered Kalman state variance (`>= 0`) |
-| 13 | `recession_prob` | `FLOAT64` | Calibrated OOS recession/contraction probability in `[0, 1]` |
-| 14 | `global_sync_index` | `FLOAT64` | Monthly Global Synchronization Index `R_t` in `[0, 1]` |
-| 15 | `model_version` | `STRING` | Semantic contract version (`v2.0.0`) |
-| 16 | `published_at` | `TIMESTAMP` | UTC publication timestamp |
+| 13 | `recession_prob` | `FLOAT64` | Calibrated OOS contemporaneous recession probability (`Now`) in `[0, 1]` |
+| 14–17 | `rec_prob_{3,6,12,18}m` | `FLOAT64` | Monotone OOS cumulative forward contraction probabilities (`3M/6M/12M/18M`) |
+| 18 | `global_sync_index` | `FLOAT64` | Monthly Global Synchronization Index `R_t` in `[0, 1]` |
+| 19 | `model_version` | `STRING` | Semantic contract version (`v2.1.0`) |
+| 20 | `published_at` | `TIMESTAMP` | UTC publication timestamp |
+
+### 2. Companion 18-Month Forecast Contract (`v1_cycle_forecast_monthly` — 16 Columns)
+- **Location:** `US` | **Write Mode:** Atomic `WRITE_TRUNCATE` | **Clustering:** `region_code, forecast_origin_date` | **Coverage:** `234` rows (`13` regions × `18` monthly horizons)
+- **Schema:** `forecast_origin_date (DATE)`, `target_date (DATE)`, `horizon_months (INT64)`, `region_code (STRING)`, `region_name (STRING)`, `is_aggregate (BOOL)`, `cycle_level_pred (FLOAT64)`, `cycle_velocity_pred (FLOAT64)`, `phase_angle_pred (FLOAT64)`, `amplitude_pred (FLOAT64)`, `phase_label_pred (STRING)`, `forecast_std (FLOAT64)`, `level_ci_low (FLOAT64)`, `level_ci_high (FLOAT64)`, `model_version (STRING)`, `published_at (TIMESTAMP)`.
 
 ---
 
@@ -144,13 +154,13 @@ python -m venv .venv
 # 2. Authenticate GCP ADC (and optionally set FRED_API_KEY in .env as REST fallback)
 gcloud auth application-default login
 
-# 3. Run full offline pytest verification suite (21 tests: zero-lookahead, clockwise sine, sync, calibration, Tab 1 slider/charts, YAML extensibility, BQ contract)
+# 3. Run full offline pytest verification suite (27 tests: zero-lookahead, multi-horizon embargo & monotonicity, 18M Kalman forecast, Tab 1/2 UI, YAML extensibility, BQ contracts)
 pytest -v
 
-# 4. Run causal v2 pipeline & publish Gold contract to BigQuery
+# 4. Run causal v2.1 pipeline (use --dry-run to preview locally under cache/ without writing to BigQuery)
 python scripts/publish_signals.py
 
-# 5. Launch the 4-tab Streamlit dashboard locally
+# 5. Launch the 4-tab Streamlit dashboard locally (set USE_LOCAL_SIGNALS=1 to inspect --dry-run preview files)
 streamlit run main.py
 ```
 
@@ -176,13 +186,14 @@ macro-recession-predictor/
 │   │   ├── fred_loader.py          # Zero-key FRED CSV loader with timeout circuit-breaker
 │   │   └── alignment.py            # Unified multi-region monthly panel preserving staggered starts
 │   ├── cycle/
-│   │   ├── kalman_phase.py         # Strictly causal one-sided Kalman phase & 8-stage classifier
+│   │   ├── kalman_phase.py         # Strictly causal one-sided Kalman phase, dynamics fitter & 8-stage classifier
+│   │   ├── kalman_forecast.py      # Analytical 18M damped-harmonic state & ±1σ covariance projection engine
 │   │   ├── global_composite.py     # GLOBAL_SYNC circular vector composite & sync index R_t
-│   │   └── recession_bridge.py     # Amplitude-weighted OOS logistic bridge + 1M-lag durability
+│   │   └── recession_bridge.py     # Multi-horizon (Now–18M) OOS logistic bridge + PAVA monotonicity
 │   └── publish/
-│       └── bq_publisher.py         # Pydantic 16-col Gold contract + atomic WRITE_TRUNCATE publisher
+│       └── bq_publisher.py         # Pydantic 20-col signals & 16-col forecast Gold contracts (WRITE_TRUNCATE)
 ├── scripts/
-│   └── publish_signals.py          # CLI publisher for an8rok-labs.signals_macro.v1_cycle_phase_monthly
+│   └── publish_signals.py          # CLI publisher & --dry-run local preview generator
 ├── src/                            # Preserved v1 multi-horizon ETL & BigQuery backtest modules
 ├── docs/
 │   ├── ARCHITECTURE.md             # Technical architecture specification
@@ -192,7 +203,8 @@ macro-recession-predictor/
     ├── test_global_sync.py         # Circular mean & R_t bounds tests
     ├── test_recession_bridge.py    # Polar-origin safety, base-rate harmony & wrap-around tests
     ├── test_charts_v2.py           # Sine-Wave phase segments, dual Tab 1 AppTest & slider sync tests
+    ├── test_forecast_v21.py        # Multi-horizon embargo, monotonicity, 18M forecast & v2.1 UI tests
     ├── test_region_registry.py     # Declarative YAML zero-code extensibility tests
-    ├── test_bq_contract.py         # 16-column Pydantic schema & WRITE_TRUNCATE static guards
+    ├── test_bq_contract.py         # 20-col signals + 16-col forecast Pydantic & WRITE_TRUNCATE guards
     └── verify_pipeline.py          # Preserved v1 verification suite
 ```

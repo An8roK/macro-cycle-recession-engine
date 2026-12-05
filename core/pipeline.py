@@ -1,20 +1,27 @@
-"""End-to-end orchestrator for the v2 Global Business Cycle & Sine-Curve Phase Engine."""
+"""End-to-end orchestrator for the v2.1 Global Business Cycle, Multi-Horizon Risk & Forecast Engine."""
 
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pandas as pd
 
 from core.cycle.global_composite import attach_global_composite
-from core.cycle.kalman_phase import compute_region_kalman_phases
+from core.cycle.kalman_forecast import build_forecast_panel
+from core.cycle.kalman_phase import (
+    compute_region_kalman_phases,
+    fit_all_region_cycle_dynamics,
+)
 from core.cycle.recession_bridge import compute_recession_probabilities
 from core.data.alignment import align_multi_region_panel
 from core.data.fred_loader import load_fred_bundle
 from core.data.oecd_loader import DEFAULT_CACHE_DIR, load_oecd_macro_bundle
-from core.publish.bq_publisher import build_validated_contract_df
+from core.publish.bq_publisher import (
+    build_validated_contract_df,
+    build_validated_forecast_df,
+)
 from core.registry import RegionRegistry, load_regions_registry
 
 logger = logging.getLogger(__name__)
@@ -22,12 +29,14 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class V2PipelineArtifacts:
-    """Outputs of a single causal v2 pipeline execution."""
+    """Outputs of a single causal v2.1 pipeline execution."""
 
     registry: RegionRegistry
     full_panel: pd.DataFrame
     contract_df: pd.DataFrame
     validation_metrics: pd.DataFrame
+    forecast_df: pd.DataFrame = field(default_factory=pd.DataFrame)
+    region_params: dict[str, dict[str, float]] = field(default_factory=dict)
 
 
 def run_v2_pipeline(
@@ -36,8 +45,9 @@ def run_v2_pipeline(
     cache_dir: Path | None = DEFAULT_CACHE_DIR,
     offline_fixtures_dir: Path | None = None,
     blend_us_cfnai: bool = True,
+    forecast_horizons: int = 18,
 ) -> V2PipelineArtifacts:
-    """Run batched ingestion -> alignment -> causal Kalman phase -> Global Sync -> recession bridge."""
+    """Run batched ingestion -> alignment -> causal Kalman phase -> Global Sync -> multi-horizon bridge -> 18M forecast."""
     reg = registry or load_regions_registry(registry_path)
 
     logger.info("Loading OECD CLI & CPI YoY for %d configured regions...", len(reg.regions))
@@ -74,9 +84,21 @@ def run_v2_pipeline(
     scored_panel, validation_metrics = compute_recession_probabilities(with_global, registry=reg)
     contract_df = build_validated_contract_df(scored_panel, model_version=reg.model_version)
 
+    region_params = fit_all_region_cycle_dynamics(scored_panel)
+    raw_forecast = build_forecast_panel(
+        signals_df=scored_panel,
+        region_params=region_params,
+        origin_date=None,
+        horizons=forecast_horizons,
+        registry=reg,
+    )
+    forecast_df = build_validated_forecast_df(raw_forecast, model_version=reg.model_version)
+
     return V2PipelineArtifacts(
         registry=reg,
         full_panel=scored_panel,
         contract_df=contract_df,
         validation_metrics=validation_metrics,
+        forecast_df=forecast_df,
+        region_params=region_params,
     )

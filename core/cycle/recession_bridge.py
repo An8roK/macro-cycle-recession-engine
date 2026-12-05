@@ -1,4 +1,4 @@
-"""Strictly out-of-sample recession probability bridge from amplitude-weighted Cartesian states.
+"""Strictly out-of-sample multi-horizon recession probability bridge from amplitude-weighted states.
 
 Calibration & robustness design:
 - Uses amplitude-weighted Cartesian coordinates (`cycle_level`, `cycle_velocity`,
@@ -8,8 +8,13 @@ Calibration & robustness design:
 - Harmonizes cross-country recession base rates: `USA` targets official NBER `USREC` (~11.4%),
   while international economies and `G20` target OECD CLI peak-to-trough downswings that
   actually breach below trend (`CLI < 99.5` or `cycle_level < -0.35`, with `+6M` embargo).
+- Extends contemporaneous `recession_prob` (Now) with cumulative forward contraction
+  probabilities for horizons `3M, 6M, 12M, 18M` (`rec_prob_3m`, `rec_prob_6m`,
+  `rec_prob_12m`, `rec_prob_18m`) using strict `s <= t - h` causal embargo (plus `+6M`
+  turning-point buffer for CLI contractions) and exact PAVA isotonic monotonicity across
+  horizons (`rec_prob_3m <= rec_prob_6m <= rec_prob_12m <= rec_prob_18m`).
 - Evaluates both standard OOS metrics and 1-month lagged OOS metrics (`p_{t-1}` vs `y_t`)
-  to verify durability under real-world OECD publication lags.
+  across all 5 horizons (`Now, 3M, 6M, 12M, 18M`).
 """
 
 from __future__ import annotations
@@ -23,6 +28,21 @@ from sklearn.preprocessing import StandardScaler
 
 from core.cycle.global_composite import GLOBAL_SYNC_CODE
 from core.registry import RegionRegistry
+
+FORWARD_HORIZONS: tuple[int, ...] = (3, 6, 12, 18)
+FORWARD_PROB_COLUMNS: tuple[str, ...] = (
+    "rec_prob_3m",
+    "rec_prob_6m",
+    "rec_prob_12m",
+    "rec_prob_18m",
+)
+ALL_HORIZON_SPECS: tuple[tuple[int, str, str], ...] = (
+    (0, "Now", "recession_prob"),
+    (3, "3M", "rec_prob_3m"),
+    (6, "6M", "rec_prob_6m"),
+    (12, "12M", "rec_prob_12m"),
+    (18, "18M", "rec_prob_18m"),
+)
 
 
 def detect_cli_contractions(
@@ -98,6 +118,127 @@ def _causal_prior_prob(cycle_level: np.ndarray, cycle_velocity: np.ndarray) -> n
     return 1.0 / (1.0 + np.exp(-np.clip(logit, -20.0, 20.0)))
 
 
+def _causal_horizon_prior_prob(
+    cycle_level: np.ndarray,
+    cycle_velocity: np.ndarray,
+    horizon_months: int,
+) -> np.ndarray:
+    """Smooth monotone cumulative fallback probability for horizon `h` during initial warm-up."""
+    base = _causal_prior_prob(cycle_level, cycle_velocity)
+    if horizon_months <= 0:
+        return base
+    # Cumulative hazard scaling: monotonically non-decreasing in horizon_months
+    scale = 1.0 + 0.14 * float(horizon_months)
+    return np.clip(1.0 - np.power(1.0 - np.clip(base, 1e-4, 0.90), scale), 0.0, 0.95)
+
+
+def build_forward_contraction_target(y_now: pd.Series, horizon_months: int) -> pd.Series:
+    """Construct cumulative forward contraction target `1[any contraction in t+1..t+h]`.
+
+    Rows whose `[t+1, t+h]` window extends past the end of the series (or contains `NA`
+    without an already-observed `1`) are left as `pd.NA` so incomplete future windows are
+    never falsely labeled `0`.
+    """
+    if horizon_months <= 0:
+        return y_now.astype("Int64")
+
+    arr = y_now.to_numpy()
+    n = len(arr)
+    out = np.full(n, np.nan, dtype=float)
+    for t in range(n):
+        end = t + horizon_months + 1
+        if end > n:
+            continue
+        window = arr[t + 1 : end]
+        if pd.isna(window).any():
+            known = [int(v) for v in window if not pd.isna(v)]
+            if 1 in known:
+                out[t] = 1.0
+            continue
+        out[t] = 1.0 if np.any(window.astype(int) == 1) else 0.0
+    return pd.Series(out, index=y_now.index).astype("Int64")
+
+
+def _isotonic_nondecreasing(values: np.ndarray) -> np.ndarray:
+    """Exact L2-optimal Pool-Adjacent-Violators (PAVA) projection onto `q_0 <= q_1 <= ... <= q_k`.
+
+    Preserves the mean predicted probability (zero upward bias compared to naive cummax)
+    while strictly enforcing logical cumulative monotonicity across forward horizons.
+    """
+    blocks: list[list[float]] = []  # [sum_val, count]
+    for v in np.asarray(values, dtype=float):
+        blocks.append([float(v), 1.0])
+        while len(blocks) >= 2 and (blocks[-2][0] / blocks[-2][1]) > (blocks[-1][0] / blocks[-1][1]):
+            b_last = blocks.pop()
+            blocks[-1][0] += b_last[0]
+            blocks[-1][1] += b_last[1]
+
+    out = np.empty(len(values), dtype=float)
+    pos = 0
+    for total, cnt in blocks:
+        n_cnt = int(cnt)
+        out[pos : pos + n_cnt] = total / cnt
+        pos += n_cnt
+    return np.clip(out, 0.0, 1.0)
+
+
+def _enforce_horizon_monotonicity(prob_matrix: np.ndarray) -> np.ndarray:
+    """Apply row-wise PAVA across forward horizons `(3M, 6M, 12M, 18M)`."""
+    out = np.empty_like(prob_matrix, dtype=float)
+    for i in range(prob_matrix.shape[0]):
+        out[i] = _isotonic_nondecreasing(prob_matrix[i])
+    return out
+
+
+def _fit_expanding_oos_horizon(
+    X: np.ndarray,
+    y_vals: np.ndarray,
+    prior_probs: np.ndarray,
+    embargo_months: int,
+    min_train_months: int,
+    refit_interval: int,
+    c_reg: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Run strictly causal expanding-window L2 logistic regression with `s <= t - embargo`."""
+    n = len(X)
+    probs = prior_probs.copy()
+    oos_mask = np.zeros(n, dtype=bool)
+    cached_model: Pipeline | None = None
+    steps_since_fit = refit_interval
+
+    for t in range(n):
+        train_end = t - embargo_months
+        if train_end < min_train_months:
+            continue
+
+        y_slice = y_vals[: train_end + 1]
+        valid_train = ~pd.isna(y_slice)
+        if int(valid_train.sum()) < min_train_months:
+            continue
+
+        y_train = y_slice[valid_train].astype(int)
+        if len(np.unique(y_train)) < 2:
+            continue
+
+        if cached_model is None or steps_since_fit >= refit_interval or t == n - 1:
+            pipe = Pipeline(
+                [
+                    ("scaler", StandardScaler()),
+                    ("clf", LogisticRegression(C=c_reg, max_iter=500)),
+                ]
+            )
+            pipe.fit(X[: train_end + 1][valid_train], y_train)
+            cached_model = pipe
+            steps_since_fit = 1
+        else:
+            steps_since_fit += 1
+
+        probs[t] = float(np.clip(cached_model.predict_proba(X[t : t + 1])[0, 1], 0.0, 1.0))
+        oos_mask[t] = True
+
+    return probs, oos_mask
+
+
 def _build_bridge_features(sub: pd.DataFrame, region_code: str) -> np.ndarray:
     """Construct amplitude-weighted Cartesian state features (+ optional USA yield/credit overlay).
 
@@ -131,13 +272,14 @@ def compute_oos_and_lagged_metrics(
     y_true: np.ndarray,
     y_prob: np.ndarray,
 ) -> dict[str, float]:
-    """Compute standard OOS metrics and 1-month lagged OOS durability metrics (`p_{t-1}` vs `y_t`)."""
+    """Compute standard OOS metrics, mean predicted probability, and 1-month lagged OOS metrics."""
     y = np.asarray(y_true, dtype=int)
     p = np.asarray(y_prob, dtype=float)
     both = len(np.unique(y)) == 2
 
     res = {
         "base_rate": float(np.mean(y)),
+        "mean_pred_prob": float(np.mean(p)),
         "roc_auc": float(roc_auc_score(y, p)) if both else float("nan"),
         "pr_auc": float(average_precision_score(y, p)) if both else float("nan"),
         "brier_score": float(brier_score_loss(y, p)),
@@ -162,13 +304,16 @@ def compute_recession_probabilities(
     refit_interval: int = 3,
     c_reg: float = 0.5,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Attach strictly OOS `recession_prob` and compute standard + 1M-lagged validation metrics.
+    """Attach strictly OOS multi-horizon recession probabilities (`Now, 3M, 6M, 12M, 18M`)
+    and compute per-horizon OOS calibration & durability metrics.
 
     Returns:
         (enriched_df, validation_metrics_df)
     """
     work = panel_with_global.copy()
     work["recession_prob"] = np.nan
+    for col in FORWARD_PROB_COLUMNS:
+        work[col] = np.nan
     work["recession_target"] = pd.Series([pd.NA] * len(work), dtype="Int64")
     work["is_oos_scored"] = False
 
@@ -184,96 +329,118 @@ def compute_recession_probabilities(
 
         has_nber = sub["recession_actual"].notna().sum() >= 36
         if has_nber:
-            y_series = sub["recession_actual"].copy()
-            embargo_months = 1
+            y_now_series = sub["recession_actual"].copy()
+            base_embargo = 1
             target_kind = "NBER USREC"
         else:
-            y_series = detect_cli_contractions(sub["cli"], cycle_level=sub["cycle_level"])
+            y_now_series = detect_cli_contractions(sub["cli"], cycle_level=sub["cycle_level"])
             # +6M embargo guarantees Bry-Boschan turning-point confirmation never leaks
-            embargo_months = 6
+            base_embargo = 6
             target_kind = "OECD CLI Below-Trend Contraction"
 
         X = _build_bridge_features(sub, region_code=region_code)
-        y_vals = y_series.to_numpy()
-        prior_probs = _causal_prior_prob(
-            sub["cycle_level"].to_numpy(dtype=float),
-            sub["cycle_velocity"].to_numpy(dtype=float),
+        lvl_arr = sub["cycle_level"].to_numpy(dtype=float)
+        vel_arr = sub["cycle_velocity"].to_numpy(dtype=float)
+
+        # 1. Contemporaneous (Now, h=0)
+        y_now_vals = y_now_series.to_numpy()
+        probs_now, oos_now = _fit_expanding_oos_horizon(
+            X=X,
+            y_vals=y_now_vals,
+            prior_probs=_causal_prior_prob(lvl_arr, vel_arr),
+            embargo_months=base_embargo,
+            min_train_months=min_train_months,
+            refit_interval=refit_interval,
+            c_reg=c_reg,
         )
 
-        probs = prior_probs.copy()
-        oos_mask = np.zeros(n, dtype=bool)
-        cached_model: Pipeline | None = None
-        steps_since_fit = refit_interval
-
-        for t in range(n):
-            train_end = t - embargo_months
-            if train_end < min_train_months:
-                continue
-
-            y_slice = y_vals[: train_end + 1]
-            valid_train = ~pd.isna(y_slice)
-            if int(valid_train.sum()) < min_train_months:
-                continue
-
-            y_train = y_slice[valid_train].astype(int)
-            if len(np.unique(y_train)) < 2:
-                continue
-
-            if cached_model is None or steps_since_fit >= refit_interval or t == n - 1:
-                pipe = Pipeline(
-                    [
-                        ("scaler", StandardScaler()),
-                        ("clf", LogisticRegression(C=c_reg, max_iter=500)),
-                    ]
-                )
-                pipe.fit(X[: train_end + 1][valid_train], y_train)
-                cached_model = pipe
-                steps_since_fit = 1
-            else:
-                steps_since_fit += 1
-
-            probs[t] = float(np.clip(cached_model.predict_proba(X[t : t + 1])[0, 1], 0.0, 1.0))
-            oos_mask[t] = True
-
-        work.loc[idx_positions, "recession_prob"] = probs
-        work.loc[idx_positions, "recession_target"] = y_series.to_numpy()
-        work.loc[idx_positions, "is_oos_scored"] = oos_mask
-
-        eval_mask = oos_mask & (~pd.isna(y_vals))
-        if int(eval_mask.sum()) >= 24:
-            y_eval = y_vals[eval_mask].astype(int)
-            p_eval = probs[eval_mask]
-            stats = compute_oos_and_lagged_metrics(y_eval, p_eval)
-            metric_rows.append(
-                {
-                    "region_code": region_code,
-                    "region_name": str(sub["region_name"].iloc[0]),
-                    "target_kind": target_kind,
-                    "eval_start": pd.Timestamp(sub["as_of_date"].iloc[np.where(eval_mask)[0][0]]),
-                    "eval_end": pd.Timestamp(sub["as_of_date"].iloc[np.where(eval_mask)[0][-1]]),
-                    "n_oos": int(eval_mask.sum()),
-                    "n_recessions": int(y_eval.sum()),
-                    **stats,
-                }
+        # 2. Forward cumulative horizons h in (3, 6, 12, 18) with strict s <= t - h embargo
+        # (plus Bry-Boschan +6M confirmation buffer for CLI-derived contraction targets)
+        fwd_raw = np.empty((n, len(FORWARD_HORIZONS)), dtype=float)
+        fwd_targets: dict[int, np.ndarray] = {}
+        fwd_oos_masks: dict[int, np.ndarray] = {}
+        for j, h in enumerate(FORWARD_HORIZONS):
+            y_h_series = build_forward_contraction_target(y_now_series, horizon_months=h)
+            y_h_vals = y_h_series.to_numpy()
+            embargo_h = h if has_nber else (h + base_embargo)
+            probs_h, oos_h = _fit_expanding_oos_horizon(
+                X=X,
+                y_vals=y_h_vals,
+                prior_probs=_causal_horizon_prior_prob(lvl_arr, vel_arr, horizon_months=h),
+                embargo_months=embargo_h,
+                min_train_months=min_train_months,
+                refit_interval=refit_interval,
+                c_reg=c_reg,
             )
+            fwd_raw[:, j] = probs_h
+            fwd_targets[h] = y_h_vals
+            fwd_oos_masks[h] = oos_h
 
-    # Compute GDP-weighted recession_prob for GLOBAL_SYNC from active non-aggregate countries
+        # Enforce strict cumulative monotonicity: rec_prob_3m <= rec_prob_6m <= rec_prob_12m <= rec_prob_18m
+        fwd_mono = _enforce_horizon_monotonicity(fwd_raw)
+
+        work.loc[idx_positions, "recession_prob"] = probs_now
+        for j, col in enumerate(FORWARD_PROB_COLUMNS):
+            work.loc[idx_positions, col] = fwd_mono[:, j]
+        work.loc[idx_positions, "recession_target"] = y_now_vals
+        work.loc[idx_positions, "is_oos_scored"] = oos_now
+
+        # 3. Record per-horizon OOS evaluation metrics (after monotonicity adjustment)
+        horizon_arrays: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {
+            0: (y_now_vals, probs_now, oos_now),
+        }
+        for j, h in enumerate(FORWARD_HORIZONS):
+            horizon_arrays[h] = (fwd_targets[h], fwd_mono[:, j], fwd_oos_masks[h])
+
+        for h, h_label, _ in ALL_HORIZON_SPECS:
+            y_h_vals, p_h_vals, oos_h_mask = horizon_arrays[h]
+            eval_mask = oos_h_mask & (~pd.isna(y_h_vals))
+            if int(eval_mask.sum()) >= 24:
+                y_eval = y_h_vals[eval_mask].astype(int)
+                p_eval = p_h_vals[eval_mask]
+                stats = compute_oos_and_lagged_metrics(y_eval, p_eval)
+                metric_rows.append(
+                    {
+                        "region_code": region_code,
+                        "region_name": str(sub["region_name"].iloc[0]),
+                        "horizon_months": int(h),
+                        "horizon_label": h_label,
+                        "target_kind": target_kind,
+                        "eval_start": pd.Timestamp(sub["as_of_date"].iloc[np.where(eval_mask)[0][0]]),
+                        "eval_end": pd.Timestamp(sub["as_of_date"].iloc[np.where(eval_mask)[0][-1]]),
+                        "n_oos": int(eval_mask.sum()),
+                        "n_recessions": int(y_eval.sum()),
+                        **stats,
+                    }
+                )
+
+    # Compute GDP-weighted probabilities for GLOBAL_SYNC across all 5 horizons
     non_agg_weights = {r.region_code: float(r.gdp_weight) for r in registry.non_aggregate_regions}
     constituents = work[work["region_code"].isin(non_agg_weights.keys())].copy()
     constituents["_w"] = constituents["region_code"].map(non_agg_weights).astype(float)
     w_sums = constituents.groupby("as_of_date")["_w"].transform("sum")
-    constituents["_wp"] = (constituents["_w"] / w_sums) * constituents["recession_prob"]
-    glob_prob_map = constituents.groupby("as_of_date")["_wp"].sum().clip(0.0, 1.0)
+    constituents["_wnorm"] = constituents["_w"] / w_sums
 
     glob_mask = work["region_code"] == GLOBAL_SYNC_CODE
-    work.loc[glob_mask, "recession_prob"] = (
-        work.loc[glob_mask, "as_of_date"].map(glob_prob_map).fillna(0.0).to_numpy(dtype=float)
-    )
-    work["recession_prob"] = work["recession_prob"].clip(0.0, 1.0).astype("float64")
+    for _, _, prob_col in ALL_HORIZON_SPECS:
+        constituents["_wp"] = constituents["_wnorm"] * constituents[prob_col]
+        glob_prob_map = constituents.groupby("as_of_date")["_wp"].sum().clip(0.0, 1.0)
+        work.loc[glob_mask, prob_col] = (
+            work.loc[glob_mask, "as_of_date"].map(glob_prob_map).fillna(0.0).to_numpy(dtype=float)
+        )
+        work[prob_col] = work[prob_col].clip(0.0, 1.0).astype("float64")
+
+    # Guard against floating-point rounding violations on GLOBAL_SYNC forward horizons
+    if bool(glob_mask.any()):
+        glob_fwd = work.loc[glob_mask, list(FORWARD_PROB_COLUMNS)].to_numpy(dtype=float)
+        work.loc[glob_mask, list(FORWARD_PROB_COLUMNS)] = _enforce_horizon_monotonicity(glob_fwd)
+
     work["recession_target"] = work["recession_target"].astype("Int64")
 
     metrics_df = (
-        pd.DataFrame(metric_rows).sort_values("region_code").reset_index(drop=True)
+        pd.DataFrame(metric_rows)
+        .sort_values(["region_code", "horizon_months"])
+        .reset_index(drop=True)
         if metric_rows
         else pd.DataFrame()
     )

@@ -1,7 +1,7 @@
 # Declarative Multi-Region Registry for the Global Business Cycle & Sine-Curve Phase Engine.
 # Onboarding a new OECD country requires adding a 6-line block below (zero Python edits).
 
-model_version: "v2.0.0"
+model_version: "v2.1.0"
 history_start_date: "1970-01-01"
 
 regions:

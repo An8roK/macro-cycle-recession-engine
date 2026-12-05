@@ -97,10 +97,12 @@ def test_international_target_base_rates_are_realistic_and_lag1_metrics_valid() 
     with_global = attach_global_composite(phased, reg)
     _, metrics = compute_recession_probabilities(with_global, reg)
     assert not metrics.empty
-    assert (metrics["base_rate"].between(0.08, 0.30)).all()
-    assert metrics["lag1_roc_auc"].notna().all()
-    assert (metrics["lag1_roc_auc"].between(0.5, 1.0)).all()
-    assert (metrics["lag1_brier_score"].between(0.0, 0.35)).all()
+    assert set(metrics["horizon_months"].unique()) == {0, 3, 6, 12, 18}
+    now_metrics = metrics[metrics["horizon_months"] == 0]
+    assert (now_metrics["base_rate"].between(0.08, 0.30)).all()
+    assert now_metrics["lag1_roc_auc"].notna().all()
+    assert (now_metrics["lag1_roc_auc"].between(0.5, 1.0)).all()
+    assert (now_metrics["lag1_brier_score"].between(0.0, 0.35)).all()
 
 
 def test_phase_wraparound_inserts_nan_breaks() -> None:

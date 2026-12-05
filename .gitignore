@@ -15,6 +15,7 @@ __pycache__/
 venv/
 .ipynb_checkpoints/
 .cache/
+cache/
 .pytest_cache/
 
 # Node & build artifacts
