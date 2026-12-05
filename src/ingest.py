@@ -52,7 +52,7 @@ def _build_retry_session(
     )
     adapter = HTTPAdapter(max_retries=retry)
     session = requests.Session()
-    session.headers.update({"User-Agent": "macro-recession-predictor/2.0"})
+    session.headers.update({"User-Agent": "macro-cycle-recession-engine/2.0"})
     session.mount("https://", adapter)
     session.mount("http://", adapter)
     return session

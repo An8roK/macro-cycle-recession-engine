@@ -523,7 +523,7 @@ def run_bigquery_smoke_check() -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Verify Macro Recession Predictor pipeline.")
+    parser = argparse.ArgumentParser(description="Verify Macro Cycle Recession Engine pipeline.")
     parser.add_argument(
         "--bq-smoke",
         action="store_true",

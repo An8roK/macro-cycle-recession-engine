@@ -1,1 +1,1 @@
-"""US Macro Recession Predictor — Phase 1 package."""
+"""US Macro Cycle Recession Engine — Phase 1 package."""

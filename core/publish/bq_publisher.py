@@ -320,7 +320,7 @@ class SignalsMacroPublisher:
         dataset.location = self.location
         dataset.description = (
             "Gold read-only macroeconomic cycle phase signals contract published by "
-            "macro-recession-predictor for portfolio-optimizer and downstream consumers."
+            "macro-cycle-recession-engine for portfolio-optimizer and downstream consumers."
         )
         created = self.client.create_dataset(dataset, exists_ok=True)
         logger.info("Ensured BigQuery dataset %s (location=%s).", self.full_dataset_id, self.location)

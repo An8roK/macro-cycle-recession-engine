@@ -1,4 +1,4 @@
-# Macro Recession Predictor — Phase 2 Global Multi-Region Architecture
+# Macro Cycle Recession Engine — Phase 2 Global Multi-Region Architecture
 
 ## 1. System Overview & $0 GCP Architecture
 Decoupled batch-ETL + read-only dashboard hosted in GCP project `an8rok-labs` (`us-west1`), built as a single shared container image (`python:3.14-slim`) to stay strictly within Google Cloud Always Free tiers:

@@ -1,6 +1,6 @@
-# Global Business Cycle & Sine-Curve Phase Engine (`macro-recession-predictor` v2.1)
+# Global Business Cycle & Sine-Curve Phase Engine (`macro-cycle-recession-engine` v2.1)
 
-> **Live Cloud Run Dashboard:** [https://macro-recession-predictor-371024701820.us-west1.run.app](https://macro-recession-predictor-371024701820.us-west1.run.app)
+> **Live Cloud Run Dashboard:** [https://macro-cycle-recession-engine-371024701820.us-west1.run.app](https://macro-cycle-recession-engine-371024701820.us-west1.run.app)
 
 A standalone, strictly causal **Global Business Cycle, Multi-Horizon Recession Risk & 18-Month Sine-Curve Forecast Engine** tracking **10 major economies** (`USA`, `CHN`, `IND`, `DEU`, `JPN`, `GBR`, `FRA`, `BRA`, `CAN`, `KOR`), official OECD aggregates (`G20`, `G4E`), and a GDP-weighted **Global Vector Composite (`GLOBAL_SYNC`)** from `1970–Present`. Built as both an institutional macro dashboard on Google Cloud Run (`us-west1`) and a Hub-and-Spoke **BigQuery Gold Signal Contract** (`an8rok-labs.signals_macro.v1_cycle_phase_monthly` + companion `v1_cycle_forecast_monthly`, location `US`) for downstream cross-dataset joins with `portfolio-optimizer`.
 
@@ -169,7 +169,7 @@ streamlit run main.py
 ## Repository Structure
 
 ```text
-macro-recession-predictor/
+macro-cycle-recession-engine/
 ├── main.py                         # Stateless 4-tab Streamlit + Plotly v2 dashboard
 ├── app.py                          # Entrypoint alias delegating to main.py
 ├── Dockerfile                      # Shared python:3.14-slim image for Cloud Run Service & Job
