@@ -3,9 +3,13 @@ python-dotenv
 pandas
 numpy
 scikit-learn
+statsmodels
+pydantic
+pyyaml
 google-cloud-bigquery
 pandas-gbq
 pyarrow
 db-dtypes
 streamlit
 plotly
+pytest

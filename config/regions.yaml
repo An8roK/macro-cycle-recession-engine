@@ -1,0 +1,122 @@
+# Declarative Multi-Region Registry for the Global Business Cycle & Sine-Curve Phase Engine.
+# Onboarding a new OECD country requires adding a 6-line block below (zero Python edits).
+
+model_version: "v2.0.0"
+history_start_date: "1970-01-01"
+
+regions:
+  - region_code: "USA"
+    region_name: "United States"
+    oecd_cli_code: "USA"
+    oecd_cpi_code: "USA"
+    bis_cpi_code: "US"
+    is_aggregate: false
+    gdp_weight: 0.30
+    benchmark_etf: "VTI"
+    fred_recession_series: "USREC"
+    fred_supplement_series:
+      - "INDPRO"
+      - "PAYEMS"
+      - "CFNAI"
+      - "T10Y2Y"
+      - "BAMLH0A0HYM2"
+      - "PCEPILFE"
+
+  - region_code: "CHN"
+    region_name: "China"
+    oecd_cli_code: "CHN"
+    oecd_cpi_code: "CHN"
+    bis_cpi_code: "CN"
+    is_aggregate: false
+    gdp_weight: 0.22
+    benchmark_etf: "FXI"
+
+  - region_code: "IND"
+    region_name: "India"
+    oecd_cli_code: "IND"
+    oecd_cpi_code: "IND"
+    bis_cpi_code: "IN"
+    is_aggregate: false
+    gdp_weight: 0.10
+    benchmark_etf: "INDA"
+
+  - region_code: "DEU"
+    region_name: "Germany"
+    oecd_cli_code: "DEU"
+    oecd_cpi_code: "DEU"
+    bis_cpi_code: "DE"
+    is_aggregate: false
+    gdp_weight: 0.07
+    benchmark_etf: "EWG"
+
+  - region_code: "JPN"
+    region_name: "Japan"
+    oecd_cli_code: "JPN"
+    oecd_cpi_code: "JPN"
+    bis_cpi_code: "JP"
+    is_aggregate: false
+    gdp_weight: 0.06
+    benchmark_etf: "EWJ"
+
+  - region_code: "GBR"
+    region_name: "United Kingdom"
+    oecd_cli_code: "GBR"
+    oecd_cpi_code: "GBR"
+    bis_cpi_code: "GB"
+    is_aggregate: false
+    gdp_weight: 0.06
+    benchmark_etf: "EWU"
+
+  - region_code: "FRA"
+    region_name: "France"
+    oecd_cli_code: "FRA"
+    oecd_cpi_code: "FRA"
+    bis_cpi_code: "FR"
+    is_aggregate: false
+    gdp_weight: 0.05
+    benchmark_etf: "EWQ"
+
+  - region_code: "BRA"
+    region_name: "Brazil"
+    oecd_cli_code: "BRA"
+    oecd_cpi_code: "BRA"
+    bis_cpi_code: "BR"
+    is_aggregate: false
+    gdp_weight: 0.05
+    benchmark_etf: "EWZ"
+
+  - region_code: "CAN"
+    region_name: "Canada"
+    oecd_cli_code: "CAN"
+    oecd_cpi_code: "CAN"
+    bis_cpi_code: "CA"
+    is_aggregate: false
+    gdp_weight: 0.05
+    benchmark_etf: "EWC"
+
+  - region_code: "KOR"
+    region_name: "South Korea"
+    oecd_cli_code: "KOR"
+    oecd_cpi_code: "KOR"
+    bis_cpi_code: "KR"
+    is_aggregate: false
+    gdp_weight: 0.04
+    benchmark_etf: "EWY"
+
+  - region_code: "G4E"
+    region_name: "Euro-4 Major Europe"
+    oecd_cli_code: "G4E"
+    oecd_cpi_code: "EA20"
+    bis_cpi_code: "XM"
+    is_aggregate: true
+    gdp_weight: 0.0
+    benchmark_etf: "EZU"
+
+  - region_code: "G20"
+    region_name: "G20 Global Aggregate"
+    oecd_cli_code: "G20"
+    oecd_cpi_code: "G20"
+    bis_cpi_code: null
+    is_aggregate: true
+    gdp_weight: 0.0
+    benchmark_etf: "ACWI"
