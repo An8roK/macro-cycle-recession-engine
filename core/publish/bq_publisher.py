@@ -229,7 +229,9 @@ class SignalsMacroPublisher:
             FROM `{self.full_table_id}`
             ORDER BY region_code, as_of_date
         """
-        df = self.client.query(sql, location=self.location).to_dataframe()
+        df = self.client.query(sql, location=self.location).to_dataframe(
+            create_bqstorage_client=False
+        )
         if not df.empty:
             df["as_of_date"] = pd.to_datetime(df["as_of_date"])
         return df
@@ -246,7 +248,11 @@ class SignalsMacroPublisher:
                 MAX(published_at) AS latest_published_at
             FROM `{self.full_table_id}`
         """
-        stats = self.client.query(sql, location=self.location).to_dataframe().iloc[0]
+        stats = (
+            self.client.query(sql, location=self.location)
+            .to_dataframe(create_bqstorage_client=False)
+            .iloc[0]
+        )
         return {
             "table_id": self.full_table_id,
             "location": table.location,

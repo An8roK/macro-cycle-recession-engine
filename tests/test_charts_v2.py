@@ -167,13 +167,17 @@ def test_polar_clock_near_trend_label_sits_off_radial_tick_axis() -> None:
     assert quadrant_for_angle(135.0) == "Recovery"
 
 
-def test_tab1_sine_wave_slider_persistence_and_bidirectional_selectboxes(monkeypatch) -> None:
-    """Regression test: manual slider drags must never snap back and must sync with Start/End selects."""
+def test_tab1_sine_wave_slider_persistence_and_bidirectional_selectboxes(monkeypatch, caplog) -> None:
+    """Regression test: manual slider drags must never snap back, sync with Start/End selects,
+    and emit zero Streamlit duplicate-default logger warnings."""
+    import logging
     from pathlib import Path
     from unittest.mock import MagicMock
     from streamlit.testing.v1 import AppTest
     from core.publish import bq_publisher as bq_pub_mod
     from src import warehouse as wh_mod
+
+    caplog.set_level(logging.WARNING, logger="streamlit")
 
     # Build a 30-year synthetic panel (1996-01 -> 2025-12) so 1999-03..2003-09, GFC, and 2015..2018 exist
     dates = pd.date_range("1996-01-01", periods=360, freq="MS")
@@ -237,21 +241,26 @@ def test_tab1_sine_wave_slider_persistence_and_bidirectional_selectboxes(monkeyp
     assert not at.exception
     assert not at.warning
 
+    def _active_slider():
+        rev = int(at.session_state["_sine_slider_rev"]) if "_sine_slider_rev" in at.session_state else 0
+        return at.select_slider(key=f"sine_window_{rev}")
+
     # 2. Click "2008 GFC" preset and confirm slider + Start/End selectboxes update
     gfc_btn = [b for b in at.button if b.label == "2008 GFC"][0]
     gfc_btn.click().run()
     assert not at.exception
     assert not at.warning
-    assert at.session_state["sine_window"] == ("2007-06", "2010-06")
+    assert at.session_state["_sine_window_saved"] == ("2007-06", "2010-06")
+    assert _active_slider().value == ("2007-06", "2010-06")
     assert at.session_state["sine_start_select"] == "2007-06"
     assert at.session_state["sine_end_select"] == "2010-06"
 
     # 3. Manually set slider to an arbitrary non-preset window ("1999-03", "2003-09")
-    slider = at.select_slider(key="sine_window")
-    slider.set_range("1999-03", "2003-09").run()
+    _active_slider().set_range("1999-03", "2003-09").run()
     assert not at.exception
     assert not at.warning
-    assert at.session_state["sine_window"] == ("1999-03", "2003-09")
+    assert at.session_state["_sine_window_saved"] == ("1999-03", "2003-09")
+    assert _active_slider().value == ("1999-03", "2003-09")
     assert at.session_state["sine_start_select"] == "1999-03"
     assert at.session_state["sine_end_select"] == "2003-09"
 
@@ -260,18 +269,39 @@ def test_tab1_sine_wave_slider_persistence_and_bidirectional_selectboxes(monkeyp
     env_toggle.set_value(False).run()
     assert not at.exception
     assert not at.warning
-    assert at.session_state["sine_window"] == ("1999-03", "2003-09")
-    assert at.select_slider(key="sine_window").value == ("1999-03", "2003-09")
+    assert at.session_state["_sine_window_saved"] == ("1999-03", "2003-09")
+    assert _active_slider().value == ("1999-03", "2003-09")
 
     # 4. Change Start Month / End Month selectboxes -> slider must sync cleanly (including start > end guard)
     at.selectbox(key="sine_start_select").select("2015-04").run()
     assert not at.exception
     assert not at.warning
-    assert at.session_state["sine_window"] == ("2015-04", "2015-04")
+    assert at.session_state["_sine_window_saved"] == ("2015-04", "2015-04")
+    assert _active_slider().value == ("2015-04", "2015-04")
     assert at.session_state["sine_end_select"] == "2015-04"
 
     at.selectbox(key="sine_end_select").select("2018-11").run()
     assert not at.exception
     assert not at.warning
-    assert at.session_state["sine_window"] == ("2015-04", "2018-11")
-    assert at.select_slider(key="sine_window").value == ("2015-04", "2018-11")
+    assert at.session_state["_sine_window_saved"] == ("2015-04", "2018-11")
+    assert _active_slider().value == ("2015-04", "2018-11")
+
+    # Confirm manual drag STILL works immediately after selectbox edits, and survives view switching
+    _active_slider().set_range("2012-01", "2016-06").run()
+    assert not at.exception
+    assert at.session_state["_sine_window_saved"] == ("2012-01", "2016-06")
+    assert _active_slider().value == ("2012-01", "2016-06")
+    sc = [w for w in at.get("segmented_control") if "Polar" in str(w.options)][0]
+    sc.set_value("360° Polar Clock").run()
+    sc = [w for w in at.get("segmented_control") if "Polar" in str(w.options)][0]
+    sc.set_value("Sine-Wave Cycle View").run()
+    assert not at.exception
+    assert _active_slider().value == ("2012-01", "2016-06")
+
+    # 5. Assert zero Streamlit duplicate-default warnings across all interactions
+    dup_warnings = [
+        rec.getMessage()
+        for rec in caplog.records
+        if "was created with a default value" in rec.getMessage()
+    ]
+    assert not dup_warnings, f"Unexpected Streamlit duplicate-default warnings: {dup_warnings}"

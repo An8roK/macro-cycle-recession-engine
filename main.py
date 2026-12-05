@@ -137,18 +137,23 @@ def _clamp_date_str(target: str, options: list[str]) -> str:
     return options[-1]
 
 
+def _bump_sine_slider_rev() -> None:
+    """Increment the slider widget revision so programmatic updates re-seed `value=` without Session State collision."""
+    st.session_state["_sine_slider_rev"] = int(st.session_state.get("_sine_slider_rev", 0)) + 1
+
+
 def _apply_window_preset(start_str: str, end_str: str) -> None:
     """Atomically sync _sine_window_saved, slider, and Start/End selectboxes on preset click."""
     pair = (start_str, end_str) if start_str <= end_str else (end_str, start_str)
     st.session_state["_sine_window_saved"] = pair
-    st.session_state["sine_window"] = pair
     st.session_state["sine_start_select"] = pair[0]
     st.session_state["sine_end_select"] = pair[1]
+    _bump_sine_slider_rev()
 
 
-def _sync_from_slider() -> None:
+def _sync_from_slider(slider_key: str) -> None:
     """Propagate manual two-point slider drags to _sine_window_saved and Start/End selectboxes."""
-    val = st.session_state.get("sine_window")
+    val = st.session_state.get(slider_key)
     if not (isinstance(val, (tuple, list)) and len(val) == 2):
         return
     s0, s1 = str(val[0]), str(val[1])
@@ -166,9 +171,8 @@ def _sync_from_start_select() -> None:
     if s0 > s1:
         s1 = s0
         st.session_state["sine_end_select"] = s1
-    pair = (s0, s1)
-    st.session_state["_sine_window_saved"] = pair
-    st.session_state["sine_window"] = pair
+    st.session_state["_sine_window_saved"] = (s0, s1)
+    _bump_sine_slider_rev()
 
 
 def _sync_from_end_select() -> None:
@@ -178,15 +182,15 @@ def _sync_from_end_select() -> None:
     if s1 < s0:
         s0 = s1
         st.session_state["sine_start_select"] = s0
-    pair = (s0, s1)
-    st.session_state["_sine_window_saved"] = pair
-    st.session_state["sine_window"] = pair
+    st.session_state["_sine_window_saved"] = (s0, s1)
+    _bump_sine_slider_rev()
 
 
 def _ensure_sine_window_saved(date_strs: list[str]) -> tuple[str, str]:
-    """Maintain single source of truth in non-widget `_sine_window_saved` without mutating widget keys."""
+    """Maintain single source of truth in `_sine_window_saved` and initialize missing select keys."""
     valid_set = set(date_strs)
     default_pair = (_clamp_date_str("2021-01", date_strs), date_strs[-1])
+    clamped = False
 
     if "_sine_window_saved" not in st.session_state:
         st.session_state["_sine_window_saved"] = default_pair
@@ -194,6 +198,7 @@ def _ensure_sine_window_saved(date_strs: list[str]) -> tuple[str, str]:
         val = st.session_state["_sine_window_saved"]
         if not (isinstance(val, (tuple, list)) and len(val) == 2):
             st.session_state["_sine_window_saved"] = default_pair
+            clamped = True
         else:
             s0, s1 = str(val[0]), str(val[1])
             if s0 not in valid_set or s1 not in valid_set:
@@ -202,8 +207,20 @@ def _ensure_sine_window_saved(date_strs: list[str]) -> tuple[str, str]:
                 if s0 > s1:
                     s0, s1 = s1, s0
                 st.session_state["_sine_window_saved"] = (s0, s1)
+                clamped = True
 
-    return st.session_state["_sine_window_saved"]
+    saved_start, saved_end = st.session_state["_sine_window_saved"]
+
+    # Initialize selectbox keys from `_sine_window_saved` so we can omit `index=` cleanly.
+    if clamped or st.session_state.get("sine_start_select") not in valid_set:
+        st.session_state["sine_start_select"] = saved_start
+    if clamped or st.session_state.get("sine_end_select") not in valid_set:
+        st.session_state["sine_end_select"] = saved_end
+
+    if clamped:
+        _bump_sine_slider_rev()
+
+    return saved_start, saved_end
 
 
 def _render_tab1_cycle_clock(signals_df: pd.DataFrame, clock_regions: list[str]) -> None:
@@ -241,14 +258,17 @@ def _render_tab1_cycle_clock(signals_df: pd.DataFrame, clock_regions: list[str])
         last5_start = date_strs[max(0, len(date_strs) - 60)]
         saved_start, saved_end = _ensure_sine_window_saved(date_strs)
 
-        # Synchronized Start Month dropdown | Two-point range slider | End Month dropdown
-        # Widget keys are never pre-assigned in the script body; defaults derive strictly
-        # from non-widget `_sine_window_saved`, while callbacks keep all 3 widgets in sync.
+        # Synchronized Start Month dropdown | Two-point range slider | End Month dropdown.
+        # Omit `index=` on selectboxes (Session State is sole source of truth).
+        # For `st.select_slider`, always pass a 2-tuple `value=` so SelectSliderSerde keeps
+        # range-drag deserialization (`is_range=True`) active, and bump `_sine_slider_rev` on
+        # preset/dropdown updates instead of writing the widget key directly (zero warnings).
+        slider_rev = int(st.session_state.get("_sine_slider_rev", 0))
+        slider_key = f"sine_window_{slider_rev}"
         c_start, c_slider, c_end = st.columns([1.15, 4.0, 1.15])
         c_start.selectbox(
             "Start Month",
             options=date_strs,
-            index=date_strs.index(saved_start),
             key="sine_start_select",
             on_change=_sync_from_start_select,
         )
@@ -256,13 +276,13 @@ def _render_tab1_cycle_clock(signals_df: pd.DataFrame, clock_regions: list[str])
             "Business Cycle Window (Start → End)",
             options=date_strs,
             value=(saved_start, saved_end),
-            key="sine_window",
+            key=slider_key,
             on_change=_sync_from_slider,
+            args=(slider_key,),
         )
         c_end.selectbox(
             "End Month",
             options=date_strs,
-            index=date_strs.index(saved_end),
             key="sine_end_select",
             on_change=_sync_from_end_select,
         )

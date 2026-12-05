@@ -186,7 +186,9 @@ class BigQueryWarehouse:
         job_config = bigquery.QueryJobConfig(
             query_parameters=[bigquery.ScalarQueryParameter("region", "STRING", region)]
         )
-        return self.client.query(sql, job_config=job_config, location=self.location).to_dataframe()
+        return self.client.query(sql, job_config=job_config, location=self.location).to_dataframe(
+            create_bqstorage_client=False
+        )
 
     def read_available_regions(self) -> list[str]:
         """Return distinct regions populated in recession_predictions in canonical UI order."""
@@ -194,7 +196,9 @@ class BigQueryWarehouse:
             SELECT DISTINCT region
             FROM `{self.table_ref(TABLE_PREDICTIONS)}`
         """
-        df = self.client.query(sql, location=self.location).to_dataframe()
+        df = self.client.query(sql, location=self.location).to_dataframe(
+            create_bqstorage_client=False
+        )
         if df.empty:
             return [DEFAULT_REGION]
         found = set(df["region"].tolist())
@@ -224,7 +228,9 @@ class BigQueryWarehouse:
             FROM `{self.table_ref(TABLE_PREDICTIONS)}`
             ORDER BY region, as_of_date, horizon_months, model_name
         """
-        df = self.client.query(sql, location=self.location).to_dataframe()
+        df = self.client.query(sql, location=self.location).to_dataframe(
+            create_bqstorage_client=False
+        )
         if not df.empty:
             df["as_of_date"] = pd.to_datetime(df["as_of_date"])
         return df
@@ -252,7 +258,9 @@ class BigQueryWarehouse:
             FROM `{self.table_ref(TABLE_METRICS)}`
             ORDER BY region, horizon_months, model_name
         """
-        df = self.client.query(sql, location=self.location).to_dataframe()
+        df = self.client.query(sql, location=self.location).to_dataframe(
+            create_bqstorage_client=False
+        )
         if not df.empty:
             df["eval_start_date"] = pd.to_datetime(df["eval_start_date"])
             df["eval_end_date"] = pd.to_datetime(df["eval_end_date"])
