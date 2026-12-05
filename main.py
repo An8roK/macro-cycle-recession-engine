@@ -10,6 +10,7 @@ from core.charts_v2 import (
     build_lead_lag_heatmap,
     build_multi_region_comparison_chart,
     build_regional_sine_deep_dive_chart,
+    build_sine_wave_cycle_chart,
 )
 from core.cycle.global_composite import GLOBAL_SYNC_CODE
 from core.cycle.recession_bridge import compute_oos_and_lagged_metrics, detect_cli_contractions
@@ -122,18 +123,190 @@ def _risk_delta_color(prob: float, phase_label: str) -> str:
     return "off"
 
 
+def _clamp_date_str(target: str, options: list[str]) -> str:
+    """Snap a preset YYYY-MM target to the closest valid option inside `options`."""
+    if target in options:
+        return target
+    if target <= options[0]:
+        return options[0]
+    if target >= options[-1]:
+        return options[-1]
+    for opt in options:
+        if opt >= target:
+            return opt
+    return options[-1]
+
+
+def _apply_window_preset(start_str: str, end_str: str) -> None:
+    """Atomically sync _sine_window_saved, slider, and Start/End selectboxes on preset click."""
+    pair = (start_str, end_str) if start_str <= end_str else (end_str, start_str)
+    st.session_state["_sine_window_saved"] = pair
+    st.session_state["sine_window"] = pair
+    st.session_state["sine_start_select"] = pair[0]
+    st.session_state["sine_end_select"] = pair[1]
+
+
+def _sync_from_slider() -> None:
+    """Propagate manual two-point slider drags to _sine_window_saved and Start/End selectboxes."""
+    val = st.session_state.get("sine_window")
+    if not (isinstance(val, (tuple, list)) and len(val) == 2):
+        return
+    s0, s1 = str(val[0]), str(val[1])
+    if s0 > s1:
+        s0, s1 = s1, s0
+    st.session_state["_sine_window_saved"] = (s0, s1)
+    st.session_state["sine_start_select"] = s0
+    st.session_state["sine_end_select"] = s1
+
+
+def _sync_from_start_select() -> None:
+    """Propagate Start Month dropdown edits to slider & _sine_window_saved while enforcing start <= end."""
+    s0 = str(st.session_state["sine_start_select"])
+    s1 = str(st.session_state.get("sine_end_select", st.session_state["_sine_window_saved"][1]))
+    if s0 > s1:
+        s1 = s0
+        st.session_state["sine_end_select"] = s1
+    pair = (s0, s1)
+    st.session_state["_sine_window_saved"] = pair
+    st.session_state["sine_window"] = pair
+
+
+def _sync_from_end_select() -> None:
+    """Propagate End Month dropdown edits to slider & _sine_window_saved while enforcing start <= end."""
+    s0 = str(st.session_state.get("sine_start_select", st.session_state["_sine_window_saved"][0]))
+    s1 = str(st.session_state["sine_end_select"])
+    if s1 < s0:
+        s0 = s1
+        st.session_state["sine_start_select"] = s0
+    pair = (s0, s1)
+    st.session_state["_sine_window_saved"] = pair
+    st.session_state["sine_window"] = pair
+
+
+def _ensure_sine_window_saved(date_strs: list[str]) -> tuple[str, str]:
+    """Maintain single source of truth in non-widget `_sine_window_saved` without mutating widget keys."""
+    valid_set = set(date_strs)
+    default_pair = (_clamp_date_str("2021-01", date_strs), date_strs[-1])
+
+    if "_sine_window_saved" not in st.session_state:
+        st.session_state["_sine_window_saved"] = default_pair
+    else:
+        val = st.session_state["_sine_window_saved"]
+        if not (isinstance(val, (tuple, list)) and len(val) == 2):
+            st.session_state["_sine_window_saved"] = default_pair
+        else:
+            s0, s1 = str(val[0]), str(val[1])
+            if s0 not in valid_set or s1 not in valid_set:
+                s0 = _clamp_date_str(s0, date_strs)
+                s1 = _clamp_date_str(s1, date_strs)
+                if s0 > s1:
+                    s0, s1 = s1, s0
+                st.session_state["_sine_window_saved"] = (s0, s1)
+
+    return st.session_state["_sine_window_saved"]
+
+
 def _render_tab1_cycle_clock(signals_df: pd.DataFrame, clock_regions: list[str]) -> None:
     all_dates = sorted(signals_df["as_of_date"].unique())
     scrubber_dates = [pd.Timestamp(d) for d in all_dates if pd.Timestamp(d) >= pd.Timestamp("1975-01-01")]
     if not scrubber_dates:
         scrubber_dates = [pd.Timestamp(d) for d in all_dates]
 
-    selected_date = st.select_slider(
-        "Historical Date Scrubber (Replay 2008 GFC, 2020 COVID, 2022–2024 Tightening, Today)",
-        options=scrubber_dates,
-        value=scrubber_dates[-1],
-        format_func=lambda d: d.strftime("%Y-%m"),
+    date_strs = [d.strftime("%Y-%m") for d in scrubber_dates]
+    str_to_ts = {s: d for s, d in zip(date_strs, scrubber_dates)}
+
+    view_mode = (
+        st.segmented_control(
+            "Tab 1 Cycle View",
+            options=["360° Polar Clock", "Sine-Wave Cycle View"],
+            default="360° Polar Clock",
+            label_visibility="collapsed",
+        )
+        or "360° Polar Clock"
     )
+
+    show_envelope = True
+    start_date = scrubber_dates[0]
+    selected_date = scrubber_dates[-1]
+
+    if view_mode == "360° Polar Clock":
+        selected_date = st.select_slider(
+            "Historical Date Scrubber (Replay 2008 GFC, 2020 COVID, 2022–2024 Tightening, Today)",
+            options=scrubber_dates,
+            value=scrubber_dates[-1],
+            format_func=lambda d: d.strftime("%Y-%m"),
+        )
+    else:
+        latest_str = date_strs[-1]
+        last5_start = date_strs[max(0, len(date_strs) - 60)]
+        saved_start, saved_end = _ensure_sine_window_saved(date_strs)
+
+        # Synchronized Start Month dropdown | Two-point range slider | End Month dropdown
+        # Widget keys are never pre-assigned in the script body; defaults derive strictly
+        # from non-widget `_sine_window_saved`, while callbacks keep all 3 widgets in sync.
+        c_start, c_slider, c_end = st.columns([1.15, 4.0, 1.15])
+        c_start.selectbox(
+            "Start Month",
+            options=date_strs,
+            index=date_strs.index(saved_start),
+            key="sine_start_select",
+            on_change=_sync_from_start_select,
+        )
+        start_str, end_str = c_slider.select_slider(
+            "Business Cycle Window (Start → End)",
+            options=date_strs,
+            value=(saved_start, saved_end),
+            key="sine_window",
+            on_change=_sync_from_slider,
+        )
+        c_end.selectbox(
+            "End Month",
+            options=date_strs,
+            index=date_strs.index(saved_end),
+            key="sine_end_select",
+            on_change=_sync_from_end_select,
+        )
+        start_date = str_to_ts[start_str]
+        selected_date = str_to_ts[end_str]
+
+        # Compact 1-click cycle preset buttons + amplitude envelope toggle
+        p1, p2, p3, p4, p5 = st.columns([1.2, 1.2, 1.3, 1.0, 1.5])
+        p1.button(
+            "2008 GFC",
+            help="2007-06 → 2010-06",
+            width="stretch",
+            on_click=_apply_window_preset,
+            args=(_clamp_date_str("2007-06", date_strs), _clamp_date_str("2010-06", date_strs)),
+        )
+        p2.button(
+            "2020 COVID",
+            help="2019-06 → 2022-06",
+            width="stretch",
+            on_click=_apply_window_preset,
+            args=(_clamp_date_str("2019-06", date_strs), _clamp_date_str("2022-06", date_strs)),
+        )
+        p3.button(
+            "Post-2021 Cycle",
+            help="2021-01 → Latest",
+            width="stretch",
+            on_click=_apply_window_preset,
+            args=(_clamp_date_str("2021-01", date_strs), latest_str),
+        )
+        p4.button(
+            "Last 5 Years",
+            help=f"{last5_start} → {latest_str}",
+            width="stretch",
+            on_click=_apply_window_preset,
+            args=(last5_start, latest_str),
+        )
+        show_envelope = p5.toggle("Show ± Amplitude Impact Envelope (r_t)", value=True)
+
+        n_months = (selected_date.year - start_date.year) * 12 + (selected_date.month - start_date.month) + 1
+        st.caption(
+            f"Window: `{start_str}` → `{end_str}` ({n_months} month{'s' if n_months != 1 else ''})  |  "
+            "KPI strip and snapshot table synced to window end date. "
+            "Tip: Select a single region in the sidebar for phase-colored quadrant fills & turning-point markers."
+        )
 
     snap = signals_df[signals_df["as_of_date"] == selected_date].copy()
     glob_row = snap[snap["region_code"] == GLOBAL_SYNC_CODE]
@@ -195,12 +368,23 @@ def _render_tab1_cycle_clock(signals_df: pd.DataFrame, clock_regions: list[str])
     )
 
     active_clock = [r for r in clock_regions if r in set(snap["region_code"])]
-    fig = build_cycle_clock_chart(
-        signals_df=signals_df,
-        selected_date=selected_date,
-        selected_regions=active_clock or sorted(snap["region_code"].unique()),
-        tail_months=6,
-    )
+    chosen_regions = active_clock or sorted(snap["region_code"].unique())
+
+    if view_mode == "360° Polar Clock":
+        fig = build_cycle_clock_chart(
+            signals_df=signals_df,
+            selected_date=selected_date,
+            selected_regions=chosen_regions,
+            tail_months=6,
+        )
+    else:
+        fig = build_sine_wave_cycle_chart(
+            signals_df=signals_df,
+            start_date=start_date,
+            end_date=selected_date,
+            selected_regions=chosen_regions,
+            show_envelope=show_envelope,
+        )
     st.plotly_chart(fig, theme="streamlit", width="stretch")
 
     st.subheader(f"Regional Business Cycle Snapshot ({selected_date.strftime('%Y-%m')})")

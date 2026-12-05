@@ -32,6 +32,66 @@ QUADRANT_SECTORS: tuple[tuple[float, float, str, str], ...] = (
     (270.0, 360.0, "Slowdown", "rgba(245, 158, 11, 0.10)"),
 )
 
+QUADRANT_STYLES: dict[str, dict[str, str]] = {
+    "Recovery": {"line": "#3B82F6", "fill": "rgba(59, 130, 246, 0.18)"},
+    "Expansion": {"line": "#10B981", "fill": "rgba(16, 185, 129, 0.18)"},
+    "Slowdown": {"line": "#F59E0B", "fill": "rgba(245, 158, 11, 0.18)"},
+    "Contraction": {"line": "#EF4444", "fill": "rgba(239, 68, 68, 0.18)"},
+}
+
+
+def quadrant_for_angle(angle_deg: float) -> str:
+    """Map continuous phase angle in [0, 360) to its 4-quadrant business-cycle regime."""
+    a = float(angle_deg) % 360.0
+    if 0.0 <= a < 90.0:
+        return "Expansion"
+    if 90.0 <= a < 180.0:
+        return "Recovery"
+    if 180.0 <= a < 270.0:
+        return "Contraction"
+    return "Slowdown"
+
+
+def split_phase_segments(
+    region_df: pd.DataFrame,
+) -> tuple[list[tuple[str, pd.DataFrame]], pd.DataFrame]:
+    """Split a sorted single-region timeline into gap-free contiguous quadrant segments.
+
+    Continuity rule: Each segment after the first prepends the exact boundary vertex
+    `(date_{k-1}, cycle_level_{k-1})` of the preceding segment so phase-colored wave
+    segments connect seamlessly with zero visual gaps across quadrant transitions.
+
+    Returns:
+        (segments, turning_points_df) where each element of `segments` is
+        `(quadrant_name, segment_df)` and `turning_points_df` contains rows where the
+        quadrant shifts, annotated with `transition_label`.
+    """
+    sub = region_df.sort_values("as_of_date").reset_index(drop=True).copy()
+    if sub.empty:
+        return [], pd.DataFrame()
+
+    quads = [quadrant_for_angle(a) for a in sub["phase_angle_deg"].to_numpy(dtype=float)]
+    sub["_quadrant"] = quads
+
+    segments: list[tuple[str, pd.DataFrame]] = []
+    turning_rows: list[dict] = []
+
+    run_start = 0
+    for i in range(1, len(sub)):
+        if quads[i] != quads[i - 1]:
+            seg_slice = sub.iloc[max(0, run_start - 1) if run_start > 0 else 0 : i].copy()
+            segments.append((quads[run_start], seg_slice))
+            tp = sub.iloc[i].to_dict()
+            tp["transition_label"] = f"{quads[i - 1]} → {quads[i]}"
+            turning_rows.append(tp)
+            run_start = i
+
+    final_slice = sub.iloc[max(0, run_start - 1) if run_start > 0 else 0 :].copy()
+    segments.append((quads[run_start], final_slice))
+
+    turning_df = pd.DataFrame(turning_rows) if turning_rows else pd.DataFrame()
+    return segments, turning_df
+
 
 def _color_for_region(code: str) -> str:
     if code in REGION_PALETTE:
@@ -227,8 +287,8 @@ def build_cycle_clock_chart(
     )
     fig.add_trace(
         go.Scatterpolar(
-            r=[0.34],
-            theta=[248.0],
+            r=[0.36],
+            theta=[135.0],
             mode="text",
             text=["Near-Trend / Low Conviction"],
             textfont=dict(size=9, color="rgba(148, 163, 184, 0.85)"),
@@ -678,5 +738,347 @@ def build_lead_lag_heatmap(
         height=max(360, 50 * n + 140),
         hovermode="closest",
         annotations=annotations,
+    )
+    return fig
+
+
+def _sine_hover_customdata(df: pd.DataFrame) -> np.ndarray:
+    return np.stack(
+        [
+            df["region_code"].astype(str),
+            df["phase_label"].astype(str),
+            df["phase_angle_deg"].to_numpy(dtype=float),
+            df["cycle_level"].to_numpy(dtype=float),
+            df["cycle_velocity"].to_numpy(dtype=float),
+            df["amplitude"].to_numpy(dtype=float),
+            df["inflation_z"].to_numpy(dtype=float),
+            df["recession_prob"].to_numpy(dtype=float) * 100.0,
+        ],
+        axis=-1,
+    )
+
+
+SINE_HOVER_TEMPLATE = (
+    "<b>%{customdata[0]}</b> — %{x|%Y-%m}<br>"
+    "Stage: %{customdata[1]}<br>"
+    "Phase Angle: %{customdata[2]:.1f}° | Amplitude (r_t): %{customdata[5]:.2f}<br>"
+    "Cycle Level (x_t): %{customdata[3]:+.2f} | Velocity (x_dot_t): %{customdata[4]:+.2f}<br>"
+    "Inflation z: %{customdata[6]:+.2f} | Recession Prob: %{customdata[7]:.1f}%"
+    "<extra></extra>"
+)
+
+
+def _add_amplitude_envelope(fig: go.Figure, df: pd.DataFrame, label_prefix: str = "") -> None:
+    """Overlay subtle dashed +amplitude / -amplitude impact envelope with translucent fill."""
+    amp = df["amplitude"].to_numpy(dtype=float)
+    name_tag = f"{label_prefix}± Amplitude Envelope (r_t)" if label_prefix else "± Amplitude Envelope (r_t)"
+    fig.add_trace(
+        go.Scatter(
+            x=df["as_of_date"],
+            y=amp,
+            mode="lines",
+            name=name_tag,
+            line=dict(color="rgba(148, 163, 184, 0.50)", width=1.2, dash="dash"),
+            hoverinfo="skip",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=df["as_of_date"],
+            y=-amp,
+            mode="lines",
+            line=dict(color="rgba(148, 163, 184, 0.50)", width=1.2, dash="dash"),
+            fill="tonexty",
+            fillcolor="rgba(148, 163, 184, 0.08)",
+            showlegend=False,
+            hoverinfo="skip",
+        )
+    )
+
+
+def build_sine_wave_cycle_chart(
+    signals_df: pd.DataFrame,
+    start_date: pd.Timestamp,
+    end_date: pd.Timestamp,
+    selected_regions: list[str],
+    show_envelope: bool = True,
+) -> go.Figure:
+    """Tab 1 alternate Sine-Wave Cycle View across a user-selected [start_date, end_date] window.
+
+    - Single-region mode: Contiguous phase-colored segments with soft fill-to-zero,
+      optional ±amplitude (`±r_t`) impact envelope, turning-point quadrant markers,
+      and Start/End pins.
+    - Multi-region mode: Uncluttered region-colored waves with Start/End pins and
+      optional `GLOBAL_SYNC` ±amplitude envelope when present.
+    """
+    fig = go.Figure()
+    start_ts = pd.Timestamp(start_date)
+    end_ts = pd.Timestamp(end_date)
+
+    sub = signals_df[
+        signals_df["region_code"].isin(selected_regions)
+        & (signals_df["as_of_date"] >= start_ts)
+        & (signals_df["as_of_date"] <= end_ts)
+    ].copy()
+
+    active_regions = [r for r in selected_regions if r in set(sub["region_code"])]
+
+    # Reference guides: neutral y=0 line + Near-Trend / Low Conviction band [-0.30, +0.30]
+    fig.add_hrect(
+        y0=-0.30,
+        y1=0.30,
+        fillcolor="rgba(148, 163, 184, 0.10)",
+        line_width=0,
+        layer="below",
+    )
+    fig.add_hline(y=0.30, line_width=0.9, line_dash="dot", line_color="rgba(148, 163, 184, 0.40)")
+    fig.add_hline(y=-0.30, line_width=0.9, line_dash="dot", line_color="rgba(148, 163, 184, 0.40)")
+    fig.add_hline(y=0.0, line_width=1.4, line_color="rgba(148, 163, 184, 0.70)")
+
+    if not active_regions:
+        _apply_transparent_layout(
+            fig,
+            title="Sine-Wave Cycle View — No observations in selected range",
+            yaxis_title="Filtered Cycle Level (x_t)",
+        )
+        return fig
+
+    is_single = len(active_regions) == 1
+
+    if is_single:
+        reg = active_regions[0]
+        r_df = sub[sub["region_code"] == reg].sort_values("as_of_date").reset_index(drop=True)
+
+        if show_envelope:
+            _add_amplitude_envelope(fig, r_df)
+
+        segments, turning_df = split_phase_segments(r_df)
+        seen_quads: set[str] = set()
+        for quad_name, seg_df in segments:
+            style = QUADRANT_STYLES[quad_name]
+            show_leg = quad_name not in seen_quads
+            seen_quads.add(quad_name)
+            fig.add_trace(
+                go.Scatter(
+                    x=seg_df["as_of_date"],
+                    y=seg_df["cycle_level"],
+                    mode="lines",
+                    name=quad_name,
+                    line=dict(color=style["line"], width=2.8),
+                    fill="tozeroy",
+                    fillcolor=style["fill"],
+                    legendgroup=quad_name,
+                    showlegend=show_leg,
+                    hoverinfo="skip",
+                )
+            )
+
+        # Unified rich hover layer along the full curve (prevents duplicate hovers at shared vertices)
+        fig.add_trace(
+            go.Scatter(
+                x=r_df["as_of_date"],
+                y=r_df["cycle_level"],
+                mode="markers",
+                marker=dict(size=6, opacity=0.0),
+                customdata=_sine_hover_customdata(r_df),
+                hovertemplate=SINE_HOVER_TEMPLATE,
+                showlegend=False,
+                name=reg,
+            )
+        )
+
+        # Turning-point dots where quadrant changes
+        if not turning_df.empty:
+            tp_colors = [
+                QUADRANT_STYLES[quadrant_for_angle(a)]["line"]
+                for a in turning_df["phase_angle_deg"]
+            ]
+            fig.add_trace(
+                go.Scatter(
+                    x=turning_df["as_of_date"],
+                    y=turning_df["cycle_level"],
+                    mode="markers",
+                    name="Quadrant Shift",
+                    marker=dict(
+                        size=7,
+                        color=tp_colors,
+                        line=dict(color="white", width=1.1),
+                    ),
+                    customdata=np.stack(
+                        [
+                            turning_df["transition_label"].astype(str),
+                            turning_df["phase_angle_deg"].to_numpy(dtype=float),
+                        ],
+                        axis=-1,
+                    ),
+                    hovertemplate=(
+                        "<b>Quadrant Shift</b> (%{x|%Y-%m})<br>"
+                        "%{customdata[0]} (%{customdata[1]:.1f}°)<extra></extra>"
+                    ),
+                )
+            )
+
+        # Start Pin (hollow circle) & End Pin (glowing filled marker + stage annotation)
+        start_row = r_df.iloc[0]
+        end_row = r_df.iloc[-1]
+        start_color = QUADRANT_STYLES[quadrant_for_angle(float(start_row["phase_angle_deg"]))]["line"]
+        end_color = QUADRANT_STYLES[quadrant_for_angle(float(end_row["phase_angle_deg"]))]["line"]
+
+        fig.add_trace(
+            go.Scatter(
+                x=[start_row["as_of_date"]],
+                y=[float(start_row["cycle_level"])],
+                mode="markers",
+                name="Start Pin",
+                marker=dict(
+                    symbol="circle-open",
+                    size=11,
+                    color=start_color,
+                    line=dict(color=start_color, width=2.5),
+                ),
+                hovertemplate=(
+                    f"<b>Start ({reg})</b>: %{{x|%Y-%m}}<br>"
+                    f"Stage: {start_row['phase_label']} ({float(start_row['phase_angle_deg']):.1f}°)<extra></extra>"
+                ),
+            )
+        )
+        # Subtle outer glow ring + solid core at End Pin
+        fig.add_trace(
+            go.Scatter(
+                x=[end_row["as_of_date"]],
+                y=[float(end_row["cycle_level"])],
+                mode="markers",
+                marker=dict(size=20, color=end_color, opacity=0.28),
+                showlegend=False,
+                hoverinfo="skip",
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=[end_row["as_of_date"]],
+                y=[float(end_row["cycle_level"])],
+                mode="markers",
+                name="End Pin",
+                marker=dict(
+                    symbol="circle",
+                    size=11,
+                    color=end_color,
+                    line=dict(color="white", width=1.8),
+                ),
+                hovertemplate=(
+                    f"<b>End ({reg})</b>: %{{x|%Y-%m}}<br>"
+                    f"Stage: {end_row['phase_label']} ({float(end_row['phase_angle_deg']):.1f}°, r={float(end_row['amplitude']):.2f})<extra></extra>"
+                ),
+            )
+        )
+        fig.add_annotation(
+            x=end_row["as_of_date"],
+            y=float(end_row["cycle_level"]),
+            text=(
+                f"<b>{reg}</b>: {end_row['phase_label']}<br>"
+                f"{float(end_row['phase_angle_deg']):.1f}° · r={float(end_row['amplitude']):.2f}"
+            ),
+            showarrow=True,
+            arrowhead=2,
+            ax=-26,
+            ay=-42 if float(end_row["cycle_level"]) >= 0 else 42,
+            font=dict(size=10),
+            bgcolor="rgba(15, 23, 42, 0.78)",
+            bordercolor=end_color,
+            borderwidth=1,
+            borderpad=4,
+        )
+
+        title = (
+            f"{r_df['region_name'].iloc[0]} ({reg}) — Sine-Wave Cycle View "
+            f"({start_ts.strftime('%Y-%m')} → {end_ts.strftime('%Y-%m')})"
+        )
+    else:
+        # Multi-region comparison mode (uncluttered lines + Start/End pins)
+        if show_envelope and GLOBAL_SYNC_CODE in active_regions:
+            g_df = sub[sub["region_code"] == GLOBAL_SYNC_CODE].sort_values("as_of_date")
+            if not g_df.empty:
+                _add_amplitude_envelope(fig, g_df, label_prefix="GLOBAL_SYNC ")
+
+        ordered = sorted(
+            active_regions,
+            key=lambda r: (r in (GLOBAL_SYNC_CODE, "G20"), r),
+        )
+        for reg in ordered:
+            r_df = sub[sub["region_code"] == reg].sort_values("as_of_date").reset_index(drop=True)
+            if r_df.empty:
+                continue
+            color = _color_for_region(reg)
+            is_glob = reg in (GLOBAL_SYNC_CODE, "G20")
+
+            fig.add_trace(
+                go.Scatter(
+                    x=r_df["as_of_date"],
+                    y=r_df["cycle_level"],
+                    mode="lines",
+                    name=reg,
+                    line=dict(color=color, width=3.0 if is_glob else 1.9),
+                    legendgroup=reg,
+                    customdata=_sine_hover_customdata(r_df),
+                    hovertemplate=SINE_HOVER_TEMPLATE,
+                )
+            )
+            # Start Pin (hollow) and End Pin (filled)
+            fig.add_trace(
+                go.Scatter(
+                    x=[r_df["as_of_date"].iloc[0]],
+                    y=[float(r_df["cycle_level"].iloc[0])],
+                    mode="markers",
+                    marker=dict(
+                        symbol="circle-open",
+                        size=9 if is_glob else 7,
+                        color=color,
+                        line=dict(color=color, width=2.0),
+                    ),
+                    legendgroup=reg,
+                    showlegend=False,
+                    hoverinfo="skip",
+                )
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=[r_df["as_of_date"].iloc[-1]],
+                    y=[float(r_df["cycle_level"].iloc[-1])],
+                    mode="markers",
+                    marker=dict(
+                        symbol="diamond" if reg == GLOBAL_SYNC_CODE else "circle",
+                        size=11 if is_glob else 8,
+                        color=color,
+                        line=dict(color="white", width=1.2),
+                    ),
+                    legendgroup=reg,
+                    showlegend=False,
+                    hoverinfo="skip",
+                )
+            )
+
+        title = (
+            f"Multi-Region Sine-Wave Cycle View ({len(active_regions)} Regions, "
+            f"{start_ts.strftime('%Y-%m')} → {end_ts.strftime('%Y-%m')})"
+        )
+
+    # Subtle annotation for the Near-Trend / Low Conviction (±0.30) horizontal band
+    fig.add_annotation(
+        xref="paper",
+        x=0.01,
+        y=0.31,
+        text="Near-Trend / Low Conviction (±0.30)",
+        showarrow=False,
+        xanchor="left",
+        yanchor="bottom",
+        font=dict(size=10, color="rgba(148, 163, 184, 0.85)"),
+    )
+
+    _apply_transparent_layout(fig, title=title, yaxis_title="Filtered Cycle Level (x_t)")
+    fig.update_layout(
+        height=560,
+        hovermode="x unified",
+        margin=dict(l=52, r=28, t=96, b=48),
+        legend=dict(orientation="h", yanchor="bottom", y=1.06, xanchor="center", x=0.5),
     )
     return fig

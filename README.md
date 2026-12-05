@@ -8,7 +8,9 @@ A standalone, strictly causal **Global Business Cycle & 360° Sine-Curve Phase E
 
 ## Dashboard Preview (Live Dark Mode)
 
-### 1. 360° Global Business Cycle Clock
+### 1. 360° Global Business Cycle Clock & Sine-Wave Cycle View
+Tab 1 includes an interactive view switcher between the flagship **360° Polar Clock** (6-month trailing comet tails, `r = 0.30` near-trend ring, single-date scrubber) and the **Sine-Wave Cycle View** (two-point business-cycle range slider, bidirectional `Start Month` / `End Month` dropdowns, 1-click regime presets, contiguous 4-quadrant phase fills, and optional `±r_t` amplitude impact envelope).
+
 ![Global Business Cycle Clock](docs/screenshots/tab1_global_cycle_clock.png)
 
 ### 2. Regional Sine-Curve Deep Dive & Kalman Uncertainty
@@ -142,7 +144,7 @@ python -m venv .venv
 # 2. Authenticate GCP ADC (and optionally set FRED_API_KEY in .env as REST fallback)
 gcloud auth application-default login
 
-# 3. Run full offline pytest verification suite (16 tests: zero-lookahead, clockwise sine, sync, calibration, YAML extensibility, BQ contract)
+# 3. Run full offline pytest verification suite (21 tests: zero-lookahead, clockwise sine, sync, calibration, Tab 1 slider/charts, YAML extensibility, BQ contract)
 pytest -v
 
 # 4. Run causal v2 pipeline & publish Gold contract to BigQuery
@@ -161,6 +163,7 @@ macro-recession-predictor/
 ├── main.py                         # Stateless 4-tab Streamlit + Plotly v2 dashboard
 ├── app.py                          # Entrypoint alias delegating to main.py
 ├── Dockerfile                      # Shared python:3.14-slim image for Cloud Run Service & Job
+├── pytest.ini                      # Pytest rootpath & test discovery config
 ├── requirements.txt                # Python 3.14-compatible dependencies
 ├── config/
 │   └── regions.yaml                # Declarative multi-region registry (6-line onboarding)
@@ -188,6 +191,7 @@ macro-recession-predictor/
     ├── test_kalman_causality.py    # Zero-lookahead shock invariance & clockwise sine-wave tests
     ├── test_global_sync.py         # Circular mean & R_t bounds tests
     ├── test_recession_bridge.py    # Polar-origin safety, base-rate harmony & wrap-around tests
+    ├── test_charts_v2.py           # Sine-Wave phase segments, dual Tab 1 AppTest & slider sync tests
     ├── test_region_registry.py     # Declarative YAML zero-code extensibility tests
     ├── test_bq_contract.py         # 16-column Pydantic schema & WRITE_TRUNCATE static guards
     └── verify_pipeline.py          # Preserved v1 verification suite
