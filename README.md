@@ -58,6 +58,8 @@ flowchart LR
     BQ -->|"Read-Only Gold Contract (roles/bigquery.dataViewer)"| PO
 ```
 
+- **Automated Weekly Refresh (`us-west1`):** Cloud Scheduler job `macro-recession-weekly` (`0 6 * * 1`, `America/Los_Angeles` — every Monday at 6:00 AM PT) triggers Cloud Run Job `macro-recession-etl` (`python scripts/publish_signals.py` using the shared `macro-cycle-recession-engine` container image) to atomically refresh both `an8rok-labs.signals_macro.v1_cycle_phase_monthly` and `v1_cycle_forecast_monthly` via `WRITE_TRUNCATE`.
+
 ---
 
 ## Methodology & Zero-Leakage Safeguards
