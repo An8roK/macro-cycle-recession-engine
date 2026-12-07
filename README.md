@@ -210,3 +210,19 @@ macro-cycle-recession-engine/
     ├── test_bq_contract.py         # 20-col signals + 16-col forecast Pydantic & WRITE_TRUNCATE guards
     └── verify_pipeline.py          # Preserved v1 verification suite
 ```
+
+---
+
+## GCP Investment Lakehouse Ecosystem (Hub & Spokes)
+
+This repository operates as **Spoke 1 (Macro Cycle & Recession Risk)** in a decoupled 4-repo GCP Investment Lakehouse centered on the **[Institutional Portfolio Optimizer Hub (Live App)](https://portfolio-optimizer-371024701820.us-west1.run.app)** ([GitHub Repo](https://github.com/An8roK/portfolio-optimizer)).
+
+- **Weekly Gold Publication (`an8rok-labs`, location `US`):** Publishes `signals_macro.v1_cycle_phase_monthly` and `signals_macro.v1_cycle_forecast_monthly` on an automated weekly schedule.
+- **Downstream Hub Consumption:** Drives regional Black-Litterman macro cycle tilts, defensive safe-haven duration/gold hedges under elevated recession probabilities, and the 30-day publication-lagged **Causal Walk-Forward Replay** inside the Portfolio Optimizer Hub.
+
+| Role | Repository | Live Cloud Run App | Gold BigQuery Contract (`an8rok-labs`, `US`) |
+| :--- | :--- | :--- | :--- |
+| **Central Hub** | [portfolio-optimizer](https://github.com/An8roK/portfolio-optimizer) | [Live App](https://portfolio-optimizer-371024701820.us-west1.run.app) | Read-only consumer of all 4 Gold datasets (`IPS → Signal Bus → 6-Solver BL → Shadow NAV & Causal Replay`) |
+| **Spoke 1: Macro** | [macro-cycle-recession-engine](https://github.com/An8roK/macro-cycle-recession-engine) | [Live App](https://macro-cycle-recession-engine-371024701820.us-west1.run.app) | `signals_macro.v1_cycle_phase_monthly`, `signals_macro.v1_cycle_forecast_monthly` |
+| **Spoke 2: Equity & ETFs** | [equity-fundamentals-warehouse](https://github.com/An8roK/equity-fundamentals-warehouse) | [Live App](https://equity-fundamentals-warehouse-371024701820.us-west1.run.app) | `signals_equity.v1_fundamental_factors`, `signals_market.v1_etf_universe`, `signals_market.v1_etf_prices_daily` |
+| **Spoke 3: Credit** | [credit-rating-workbench](https://github.com/An8roK/credit-rating-workbench) | [Live App](https://credit-rating-workbench-371024701820.us-west1.run.app) | `signals_credit.v1_default_risk`, `signals_credit.v1_market_spreads` |
